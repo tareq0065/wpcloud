@@ -139,6 +139,13 @@ export async function getDb(): Promise<PanelDatabase> {
         .filter((p): p is number => typeof p === "number" && p >= 38080)
     );
     for (const site of parsed.sites) {
+      if (site.dnsVerified || site.sslEnabled) {
+        if (site.previewPort) {
+          site.previewPort = undefined;
+          backfilled = true;
+        }
+        continue;
+      }
       if (!site.previewPort || site.previewPort < 38080) {
         while (used.has(nextPort)) {
           nextPort++;
@@ -470,7 +477,7 @@ export async function updateSiteNginxConfig(
     domain: site.domain,
     phpVersion: site.phpVersion,
     sslEnabled: site.sslEnabled,
-    previewPort: site.previewPort,
+    previewPort: site.dnsVerified || site.sslEnabled ? undefined : site.previewPort,
     options: nginxOptions,
   });
 
@@ -518,6 +525,7 @@ export async function updateSitePhpConfig(
     domain: site.domain,
     phpVersion: site.phpVersion,
     sslEnabled: site.sslEnabled,
+    previewPort: site.dnsVerified || site.sslEnabled ? undefined : site.previewPort,
     options: site.nginxOptions,
   });
 
@@ -549,6 +557,39 @@ export async function checkSiteDnsAndProtectEmail(
   if (report.emailProtection.hasExistingMail) {
     site.detectedEmailProvider = report.emailProtection.providerName;
   }
+
+  // Once the site's domain is connected, automatically retire the temporary IP preview server, mu-plugin, and UFW rule
+  if ((site.dnsVerified || site.sslEnabled) && site.status === "running") {
+    const oldPort = site.previewPort;
+    let needsNginxClean = Boolean(oldPort);
+    if (!needsNginxClean) {
+      try {
+        const diskConf = await fs.readFile(site.nginxConfigPath, "utf8");
+        if (/listen\s+38\d{3}\s*;/.test(diskConf)) {
+          needsNginxClean = true;
+        }
+      } catch {
+        // ignore if config doesn't exist in local dev
+      }
+    }
+
+    if (needsNginxClean) {
+      site.previewPort = undefined;
+      await engine.writeAndReloadNginxSite({
+        domain: site.domain,
+        phpVersion: site.phpVersion,
+        sslEnabled: site.sslEnabled,
+        previewPort: undefined,
+        options: site.nginxOptions,
+      });
+      await engine.removePreviewPortFirewall(oldPort);
+    } else if (oldPort) {
+      site.previewPort = undefined;
+      await engine.removeWpPreviewMuPlugin(site.domain);
+      await engine.removePreviewPortFirewall(oldPort);
+    }
+  }
+
   await saveDb(db);
   return report;
 }
@@ -593,12 +634,14 @@ export async function issueSiteLetsEncryptSsl(
     site.wpAdminEmail,
   ]);
 
+  const oldPreviewPort = site.previewPort;
   site.sslEnabled = true;
   site.sslIssuer = "Let's Encrypt (R11)";
   site.sslExpiresAt = new Date(
     Date.now() + 1000 * 60 * 60 * 24 * 90
   ).toISOString();
   site.dnsVerified = true;
+  site.previewPort = undefined;
   site.nginxOptions.httpsRedirect = true;
   site.updatedAt = new Date().toISOString();
 
@@ -606,9 +649,10 @@ export async function issueSiteLetsEncryptSsl(
     domain: site.domain,
     phpVersion: site.phpVersion,
     sslEnabled: true,
-    previewPort: site.previewPort,
+    previewPort: undefined,
     options: site.nginxOptions,
   });
+  await engine.removePreviewPortFirewall(oldPreviewPort);
 
   await engine.runWpCommandForSite("wp.https_url", site.linuxUser, [
     "search-replace",
@@ -794,27 +838,43 @@ export async function getSiteGeneratedConfigs(siteId: string): Promise<{
   const site = db.sites.find((s) => s.id === siteId);
   if (!site) throw new Error("Site not found");
 
+  const effectivePreviewPort =
+    site.dnsVerified || site.sslEnabled ? undefined : site.previewPort;
+
   const nginxConfig = generateNginxSiteConfig({
     domain: site.domain,
     wpcloudRoot: "/opt/wpcloud",
     phpVersion: site.phpVersion,
     sslEnabled: site.sslEnabled,
-    previewPort: site.previewPort,
+    previewPort: effectivePreviewPort,
     options: site.nginxOptions,
   });
 
   // Ensure Nginx config on disk and preview mu-plugin are synchronized
-  if (site.previewPort && site.status === "running") {
+  if (site.status === "running") {
     try {
       const currentDiskNginx = await fs.readFile(site.nginxConfigPath, "utf8");
-      if (!currentDiskNginx.includes(`listen ${site.previewPort}`)) {
+      const hasPreviewOnDisk = /listen\s+38\d{3}\s*;/.test(currentDiskNginx);
+      if (effectivePreviewPort && !currentDiskNginx.includes(`listen ${effectivePreviewPort}`)) {
         await engine.writeAndReloadNginxSite({
           domain: site.domain,
           phpVersion: site.phpVersion,
           sslEnabled: site.sslEnabled,
-          previewPort: site.previewPort,
+          previewPort: effectivePreviewPort,
           options: site.nginxOptions,
         });
+      } else if (!effectivePreviewPort && hasPreviewOnDisk) {
+        const oldPort = site.previewPort;
+        site.previewPort = undefined;
+        await engine.writeAndReloadNginxSite({
+          domain: site.domain,
+          phpVersion: site.phpVersion,
+          sslEnabled: site.sslEnabled,
+          previewPort: undefined,
+          options: site.nginxOptions,
+        });
+        await engine.removePreviewPortFirewall(oldPort);
+        await saveDb(db);
       }
     } catch {
       // ignore in local or before creation
@@ -871,6 +931,7 @@ export async function toggleOrDeleteSite(
   if (action === "disable") {
     await fs.rm(nginxFile, { force: true });
     await engine.runSafeCommand("nginx.reload", "systemctl", ["reload", "nginx"]);
+    await engine.removePreviewPortFirewall(site.previewPort);
     site.status = "disabled";
     site.updatedAt = new Date().toISOString();
     await saveDb(db);
@@ -878,10 +939,13 @@ export async function toggleOrDeleteSite(
   }
 
   if (action === "enable") {
+    const previewPort =
+      site.dnsVerified || site.sslEnabled ? undefined : site.previewPort;
     await engine.writeAndReloadNginxSite({
       domain: site.domain,
       phpVersion: site.phpVersion,
       sslEnabled: site.sslEnabled,
+      previewPort,
       options: site.nginxOptions,
     });
     site.status = "running";
@@ -901,6 +965,8 @@ export async function toggleOrDeleteSite(
 
   await fs.rm(nginxFile, { force: true });
   await engine.runSafeCommand("nginx.reload", "systemctl", ["reload", "nginx"]);
+  await engine.removeWpPreviewMuPlugin(site.domain);
+  await engine.removePreviewPortFirewall(site.previewPort);
   db.sites.splice(idx, 1);
   await saveDb(db);
   return { backupPath: `/opt/wpcloud/backups/${site.domain}` };

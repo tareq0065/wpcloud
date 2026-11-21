@@ -88,9 +88,13 @@ export function SiteDetailWorkspace({
   const [searchFrom, setSearchFrom] = useState("");
   const [searchTo, setSearchTo] = useState("");
 
-  // Native confirmation dialog for deleting site
-  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
-  const [confirmDomainInput, setConfirmDomainInput] = useState("");
+  // Common verified confirmation dialog for disabling or deleting site
+  const [lifecycleAction, setLifecycleAction] = useState<
+    "disable" | "delete" | null
+  >(null);
+  const [confirmKeywordInput, setConfirmKeywordInput] = useState("");
+  const [confirmAdminPassword, setConfirmAdminPassword] = useState("");
+  const [lifecycleError, setLifecycleError] = useState("");
 
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -201,6 +205,9 @@ export function SiteDetailWorkspace({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "DNS check failed");
       setDnsReport(data.dnsReport);
+      if (data.dnsReport?.readyForSsl) {
+        await loadSiteDetails();
+      }
       onSiteUpdated();
       notify(
         data.dnsReport.readyForSsl
@@ -287,25 +294,27 @@ export function SiteDetailWorkspace({
     }
   }
 
-  async function handleToggleStatus() {
-    if (!site) return;
-    const nextAction = site.status === "running" ? "disable" : "enable";
+  function openLifecyclePrompt(action: "disable" | "delete") {
+    setLifecycleAction(action);
+    setConfirmKeywordInput("");
+    setConfirmAdminPassword("");
+    setLifecycleError("");
+  }
+
+  async function handleEnableSite() {
+    if (!site || site.status === "running") return;
     setBusyAction("status");
     try {
       const res = await fetch(`/api/sites/${siteId}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: nextAction }),
+        body: JSON.stringify({ action: "enable" }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Status change failed");
+      if (!res.ok) throw new Error(data.error || "Enable failed");
       setSite(data.site);
       onSiteUpdated();
-      notify(
-        nextAction === "enable"
-          ? `Site ${site.domain} enabled and Nginx reloaded.`
-          : `Site ${site.domain} disabled.`
-      );
+      notify(`Site ${site.domain} enabled and Nginx reloaded.`);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : "Failed", "error");
     } finally {
@@ -313,21 +322,60 @@ export function SiteDetailWorkspace({
     }
   }
 
-  async function handleDeleteSite() {
-    if (!site || confirmDomainInput.trim() !== site.domain) return;
-    setBusyAction("delete");
+  async function handleConfirmLifecycleAction(e: React.FormEvent) {
+    e.preventDefault();
+    if (!site || !lifecycleAction) return;
+    const expectedKeyword = lifecycleAction === "disable" ? "DISABLE" : "DELETE";
+    if (confirmKeywordInput.trim() !== expectedKeyword) {
+      setLifecycleError(`Type ${expectedKeyword} exactly to continue.`);
+      return;
+    }
+    if (!confirmAdminPassword) {
+      setLifecycleError("Enter your WPCloud admin password.");
+      return;
+    }
+
+    setLifecycleError("");
+    setBusyAction(lifecycleAction);
     try {
-      const res = await fetch(`/api/sites/${siteId}`, { method: "DELETE" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "Delete failed");
-      setDeleteDialogOpen(false);
-      onSiteUpdated();
-      notify(
-        `Deleted ${site.domain}. Snapshot archived in ${data.backupPath}.`
-      );
-      onBack();
+      if (lifecycleAction === "disable") {
+        const res = await fetch(`/api/sites/${siteId}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "disable",
+            confirmKeyword: confirmKeywordInput.trim(),
+            adminPassword: confirmAdminPassword,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Disable failed");
+        setSite(data.site);
+        setLifecycleAction(null);
+        setConfirmAdminPassword("");
+        onSiteUpdated();
+        notify(`Site ${site.domain} disabled.`);
+      } else {
+        const res = await fetch(`/api/sites/${siteId}`, {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            confirmKeyword: confirmKeywordInput.trim(),
+            adminPassword: confirmAdminPassword,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Delete failed");
+        setLifecycleAction(null);
+        setConfirmAdminPassword("");
+        onSiteUpdated();
+        notify(`Deleted ${site.domain}. Snapshot archived in ${data.backupPath}.`);
+        onBack();
+      }
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : "Delete failed", "error");
+      setLifecycleError(
+        err instanceof Error ? err.message : "Verification failed"
+      );
     } finally {
       setBusyAction(null);
     }
@@ -393,8 +441,11 @@ export function SiteDetailWorkspace({
   ];
 
   const siteUrl = `${site.sslEnabled ? "https" : "http"}://${site.domain}`;
+  const isDomainConnected = Boolean(site.dnsVerified || site.sslEnabled);
   const previewUrl =
-    site.previewPort && vpsIpv4 ? `http://${vpsIpv4}:${site.previewPort}` : null;
+    !isDomainConnected && site.previewPort && vpsIpv4
+      ? `http://${vpsIpv4}:${site.previewPort}`
+      : null;
 
   return (
     <div className="space-y-6">
@@ -744,22 +795,28 @@ export function SiteDetailWorkspace({
                 <code className="font-mono">/opt/wpcloud/backups/</code> first.
               </p>
               <div className="mt-4 flex flex-col gap-2.5">
+                {site.status === "running" ? (
+                  <button
+                    type="button"
+                    disabled={busyAction === "disable"}
+                    onClick={() => openLifecyclePrompt("disable")}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs font-semibold text-amber-800 transition hover:bg-amber-100"
+                  >
+                    Disable Site Vhost
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busyAction === "status"}
+                    onClick={handleEnableSite}
+                    className="inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-700 transition hover:bg-emerald-100"
+                  >
+                    Enable Site Vhost
+                  </button>
+                )}
                 <button
                   type="button"
-                  disabled={busyAction === "status"}
-                  onClick={handleToggleStatus}
-                  className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-2.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-100"
-                >
-                  {site.status === "running"
-                    ? "Disable Site Vhost"
-                    : "Enable Site Vhost"}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setConfirmDomainInput("");
-                    setDeleteDialogOpen(true);
-                  }}
+                  onClick={() => openLifecyclePrompt("delete")}
                   className="inline-flex items-center justify-center gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-700 transition hover:bg-rose-100"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -1989,64 +2046,133 @@ export function SiteDetailWorkspace({
         </div>
       )}
 
-      {/* Delete Confirmation Modal using Native <dialog> (follows dialog & light-dismiss-a-dialog guides) */}
+      {/* Common Verified Prompt Dialog for Disabling or Deleting Site */}
       <NativeModalDialog
-        open={deleteDialogOpen}
-        onClose={() => setDeleteDialogOpen(false)}
-        title={`Delete ${site.domain}?`}
-        subtitle="A full backup snapshot of files and DB metadata will be saved to /opt/wpcloud/backups/ first."
+        open={Boolean(lifecycleAction)}
+        onClose={() => {
+          setLifecycleAction(null);
+          setConfirmAdminPassword("");
+          setLifecycleError("");
+        }}
+        title={
+          lifecycleAction === "disable"
+            ? `Disable ${site.domain}?`
+            : `Delete ${site.domain}?`
+        }
+        subtitle={
+          lifecycleAction === "disable"
+            ? "Removes the active Nginx vhost so the domain stops serving traffic until re-enabled."
+            : "A snapshot of site metadata will be archived to /opt/wpcloud/backups/ before removing the vhost."
+        }
       >
-        <div className="space-y-4">
-          <div className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs text-rose-800">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
-            <span>
-              Type <strong className="font-mono">{site.domain}</strong> below to
-              confirm removing the active Nginx vhost and PHP-FPM pool.
-            </span>
-          </div>
+        {lifecycleAction && (() => {
+          const requiredWord = lifecycleAction === "disable" ? "DISABLE" : "DELETE";
+          const isDelete = lifecycleAction === "delete";
+          const isValid =
+            confirmKeywordInput.trim() === requiredWord &&
+            confirmAdminPassword.length > 0;
 
-          <div>
-            <label
-              htmlFor="confirm-delete-domain"
-              className="block text-xs font-semibold text-slate-700"
-            >
-              Confirm Domain Name
-            </label>
-            <input
-              id="confirm-delete-domain"
-              type="text"
-              value={confirmDomainInput}
-              onChange={(e) => setConfirmDomainInput(e.target.value)}
-              placeholder={site.domain}
-              className="mt-1.5 block w-full rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs"
-            />
-          </div>
+          return (
+            <form onSubmit={handleConfirmLifecycleAction} className="space-y-4">
+              <div
+                className={`flex items-start gap-2.5 rounded-xl border p-3.5 text-xs ${
+                  isDelete
+                    ? "border-rose-200 bg-rose-50 text-rose-800"
+                    : "border-amber-200 bg-amber-50 text-amber-900"
+                }`}
+              >
+                <AlertTriangle
+                  className={`mt-0.5 h-4 w-4 shrink-0 ${
+                    isDelete ? "text-rose-600" : "text-amber-600"
+                  }`}
+                />
+                <span>
+                  Manual verification required for{" "}
+                  <strong className="font-mono">{site.domain}</strong>. Type{" "}
+                  <strong className="font-mono">{requiredWord}</strong> and enter
+                  your WPCloud admin password below to confirm.
+                </span>
+              </div>
 
-          {/* Follows dialog guide: autofocus placed on the safe Cancel action in a destructive confirmation */}
-          <div className="flex items-center justify-end gap-2.5 pt-2">
-            <button
-              type="button"
-              autoFocus
-              onClick={() => setDeleteDialogOpen(false)}
-              className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={
-                confirmDomainInput.trim() !== site.domain ||
-                busyAction === "delete"
-              }
-              onClick={handleDeleteSite}
-              className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
-            >
-              {busyAction === "delete"
-                ? "Archiving & Deleting..."
-                : "Archive Snapshot & Delete Site"}
-            </button>
-          </div>
-        </div>
+              <div>
+                <label
+                  htmlFor="confirm-lifecycle-word"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  Type <code className="font-mono">{requiredWord}</code> to confirm
+                </label>
+                <input
+                  id="confirm-lifecycle-word"
+                  type="text"
+                  required
+                  autoComplete="off"
+                  value={confirmKeywordInput}
+                  onChange={(e) => setConfirmKeywordInput(e.target.value)}
+                  placeholder={requiredWord}
+                  className="mt-1.5 flex h-9 w-full rounded-md border border-slate-200 bg-white px-3 py-1 font-mono text-xs shadow-2xs transition-colors focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="confirm-lifecycle-password"
+                  className="block text-xs font-semibold text-slate-700"
+                >
+                  WPCloud Admin Password
+                </label>
+                <input
+                  id="confirm-lifecycle-password"
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  value={confirmAdminPassword}
+                  onChange={(e) => setConfirmAdminPassword(e.target.value)}
+                  placeholder="Enter admin password"
+                  className="mt-1.5 flex h-9 w-full rounded-md border border-slate-200 bg-white px-3 py-1 font-mono text-xs shadow-2xs transition-colors focus:border-indigo-500 focus:outline-none"
+                />
+              </div>
+
+              {lifecycleError && (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
+                  {lifecycleError}
+                </div>
+              )}
+
+              {/* Follows dialog guide: autofocus placed on the safe Cancel action in a destructive confirmation */}
+              <div className="flex items-center justify-end gap-2.5 pt-2">
+                <button
+                  type="button"
+                  autoFocus
+                  onClick={() => {
+                    setLifecycleAction(null);
+                    setConfirmAdminPassword("");
+                    setLifecycleError("");
+                  }}
+                  className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!isValid || busyAction === lifecycleAction}
+                  className={`rounded-xl px-4 py-2 text-xs font-semibold text-white disabled:opacity-50 ${
+                    isDelete
+                      ? "bg-rose-600 hover:bg-rose-500"
+                      : "bg-amber-600 hover:bg-amber-500"
+                  }`}
+                >
+                  {busyAction === lifecycleAction
+                    ? isDelete
+                      ? "Archiving & Deleting..."
+                      : "Disabling..."
+                    : isDelete
+                      ? "Archive Snapshot & Delete Site"
+                      : "Confirm & Disable Site"}
+                </button>
+              </div>
+            </form>
+          );
+        })()}
       </NativeModalDialog>
     </div>
   );

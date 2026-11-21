@@ -352,17 +352,23 @@ export class AgentEngine {
 
     await this.runSafeCommand("nginx.reload", "systemctl", ["reload", "nginx"]);
 
-    // Ensure preview mu-plugin is installed in the WordPress site
-    await this.writeWpPreviewMuPlugin(params.domain, params.previewPort);
-
-    // If on Linux and previewPort is active, ensure UFW allows the port
+    // Install or remove preview mu-plugin and UFW preview port depending on whether previewPort is active
     if (params.previewPort && params.previewPort > 0) {
+      await this.writeWpPreviewMuPlugin(params.domain, params.previewPort);
       await this.runSafeCommand(
         "firewall.preview_port",
         "ufw",
         ["allow", `${params.previewPort}/tcp`, "comment", `WPCloud Preview ${params.domain}`],
         { allowFail: true }
       );
+    } else {
+      await this.removeWpPreviewMuPlugin(params.domain);
+      if (previousContent) {
+        const oldPortMatch = previousContent.match(/listen\s+(38\d{3})\s*;/);
+        if (oldPortMatch) {
+          await this.removePreviewPortFirewall(Number(oldPortMatch[1]));
+        }
+      }
     }
 
     return { configPath, configContent };
@@ -948,6 +954,29 @@ export class AgentEngine {
     }
 
     return muPluginPath;
+  }
+
+  public async removeWpPreviewMuPlugin(domain: string): Promise<void> {
+    const muPluginPath = path.join(
+      this.wpcloudRoot,
+      "sites",
+      domain,
+      "public",
+      "wp-content",
+      "mu-plugins",
+      "wpcloud-preview.php"
+    );
+    await fs.rm(muPluginPath, { force: true });
+  }
+
+  public async removePreviewPortFirewall(port?: number): Promise<void> {
+    if (!port || port <= 0) return;
+    await this.runSafeCommand(
+      "firewall.preview_port_delete",
+      "ufw",
+      ["delete", "allow", `${port}/tcp`],
+      { allowFail: true }
+    );
   }
 
   /**

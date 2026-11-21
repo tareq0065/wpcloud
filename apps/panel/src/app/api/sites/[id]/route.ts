@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { requireAdminSession } from "@/lib/auth";
+import { requireAdminSession, verifyPassword } from "@/lib/auth";
 import {
   NginxSiteOptionsSchema,
   PhpPoolOptionsSchema,
@@ -93,8 +93,27 @@ export async function PATCH(
       return NextResponse.json({ ok: true, ...res });
     }
 
-    if (body.action === "enable" || body.action === "disable") {
-      await toggleOrDeleteSite(id, body.action);
+    if (body.action === "disable") {
+      const db = await getDb();
+      if (String(body.confirmKeyword || "").trim() !== "DISABLE") {
+        return NextResponse.json(
+          { error: 'Type "DISABLE" exactly to confirm disabling this site.' },
+          { status: 400 }
+        );
+      }
+      if (!verifyPassword(String(body.adminPassword || ""), db.settings.adminPasswordHash)) {
+        return NextResponse.json(
+          { error: "Invalid admin password." },
+          { status: 403 }
+        );
+      }
+      await toggleOrDeleteSite(id, "disable");
+      const site = db.sites.find((s) => s.id === id);
+      return NextResponse.json({ ok: true, site });
+    }
+
+    if (body.action === "enable") {
+      await toggleOrDeleteSite(id, "enable");
       const db = await getDb();
       const site = db.sites.find((s) => s.id === id);
       return NextResponse.json({ ok: true, site });
@@ -118,6 +137,23 @@ export async function DELETE(
 
   try {
     const { id } = await context.params;
+    const body = (await req.json().catch(() => ({}))) as {
+      confirmKeyword?: string;
+      adminPassword?: string;
+    };
+    const db = await getDb();
+    if (String(body.confirmKeyword || "").trim() !== "DELETE") {
+      return NextResponse.json(
+        { error: 'Type "DELETE" exactly to confirm deleting this site.' },
+        { status: 400 }
+      );
+    }
+    if (!verifyPassword(String(body.adminPassword || ""), db.settings.adminPasswordHash)) {
+      return NextResponse.json(
+        { error: "Invalid admin password." },
+        { status: 403 }
+      );
+    }
     const res = await toggleOrDeleteSite(id, "delete");
     return NextResponse.json({ ok: true, ...res });
   } catch (err: unknown) {

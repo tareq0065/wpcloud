@@ -1095,7 +1095,10 @@ export default function WpCloudAppPage() {
                           </td>
                           <td className="px-4 py-4 text-right">
                             <div className="inline-flex items-center gap-2">
-                              {site.previewPort && overview?.settings.vpsIpv4 && (
+                              {!site.dnsVerified &&
+                                !site.sslEnabled &&
+                                site.previewPort &&
+                                overview?.settings.vpsIpv4 && (
                                 <a
                                   href={`http://${overview.settings.vpsIpv4}:${site.previewPort}`}
                                   target="_blank"
