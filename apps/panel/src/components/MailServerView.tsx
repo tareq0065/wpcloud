@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowRightLeft,
@@ -112,13 +112,21 @@ export function MailServerView({
   const [deleteDomainTarget, setDeleteDomainTarget] =
     useState<MailDomainRecord | null>(null);
 
+  const initialFilterRef = useRef<string | undefined>(initialDomainFilter);
+  initialFilterRef.current = initialDomainFilter;
+  const appliedFilterRef = useRef<string | undefined>(undefined);
+  const hasLoadedOnceRef = useRef(false);
+
   const loadMailData = useCallback(async () => {
-    setLoading(true);
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
+    }
     try {
       const res = await fetch("/api/mail");
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to load mail state");
 
+      hasLoadedOnceRef.current = true;
       setMailServer(data.mailServer);
       setDomainDnsMap(data.domainDnsMap || {});
 
@@ -134,37 +142,62 @@ export function MailServerView({
       }
 
       const domains = (data.mailServer.domains || []) as MailDomainRecord[];
-      if (initialDomainFilter) {
-        const match = domains.find((d) => d.domain === initialDomainFilter);
+      const mailboxes = (data.mailServer.mailboxes || []) as MailboxRecord[];
+
+      let preferredDomainId = "";
+      const activeFilter = initialFilterRef.current;
+      if (activeFilter && appliedFilterRef.current !== activeFilter) {
+        const match = domains.find((d) => d.domain === activeFilter);
         if (match) {
-          setSelectedDomainId(match.id);
-          setMbDomainId(match.id);
-        } else if (domains[0]) {
-          setSelectedDomainId(domains[0].id);
-          setMbDomainId(domains[0].id);
+          preferredDomainId = match.id;
         }
-      } else if (
-        domains.length > 0 &&
-        (!selectedDomainId || !domains.some((d) => d.id === selectedDomainId))
-      ) {
-        setSelectedDomainId(domains[0].id);
-        setMbDomainId(domains[0].id);
+        appliedFilterRef.current = activeFilter;
       }
 
-      if (data.mailServer.mailboxes?.[0] && !targetEmail) {
-        setTargetEmail(data.mailServer.mailboxes[0].email);
-        setSourceEmail(data.mailServer.mailboxes[0].email);
-      }
+      setSelectedDomainId((prev) => {
+        if (domains.length === 0) return "";
+        if (preferredDomainId) return preferredDomainId;
+        if (prev && domains.some((d) => d.id === prev)) return prev;
+        return domains[0].id;
+      });
+
+      setMbDomainId((prev) => {
+        if (domains.length === 0) return "";
+        if (preferredDomainId) return preferredDomainId;
+        if (prev && domains.some((d) => d.id === prev)) return prev;
+        return domains[0].id;
+      });
+
+      setTargetEmail((prev) => {
+        if (mailboxes.length === 0) return "";
+        if (prev && mailboxes.some((m) => m.email === prev)) return prev;
+        return mailboxes[0].email;
+      });
+
+      setSourceEmail((prev) => prev || mailboxes[0]?.email || "");
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : "Failed to load mail", "error");
     } finally {
       setLoading(false);
     }
-  }, [initialDomainFilter, notify, selectedDomainId, targetEmail]);
+  }, [notify]);
 
   useEffect(() => {
     void loadMailData();
   }, [loadMailData]);
+
+  useEffect(() => {
+    if (!mailServer || !initialDomainFilter) return;
+    if (appliedFilterRef.current === initialDomainFilter) return;
+    const match = mailServer.domains.find(
+      (d) => d.domain === initialDomainFilter
+    );
+    appliedFilterRef.current = initialDomainFilter;
+    if (match) {
+      setSelectedDomainId(match.id);
+      setMbDomainId(match.id);
+    }
+  }, [initialDomainFilter, mailServer]);
 
   const hasRunningSync = Boolean(
     mailServer?.syncJobs?.some((j) => j.status === "running")
@@ -290,9 +323,11 @@ export function MailServerView({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Could not delete mail domain");
+      const deletedId = deleteDomainTarget.id;
       notify(`Deleted mail domain ${deleteDomainTarget.domain}`);
       setDeleteDomainTarget(null);
-      setSelectedDomainId("");
+      setSelectedDomainId((prev) => (prev === deletedId ? "" : prev));
+      setMbDomainId((prev) => (prev === deletedId ? "" : prev));
       await loadMailData();
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : "Delete failed", "error");
@@ -414,13 +449,29 @@ export function MailServerView({
     }
   }
 
-  if (loading || !mailServer) {
+  if (!mailServer) {
     return (
       <div className="rounded-2xl border border-slate-200/80 bg-white p-8 shadow-2xs">
-        <div className="flex items-center gap-3 text-sm text-slate-500">
-          <RefreshCw className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
-          Loading Mail &amp; Webmail workspace...
-        </div>
+        {loading ? (
+          <div className="flex items-center gap-3 text-sm text-slate-500">
+            <RefreshCw className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
+            Loading Mail &amp; Webmail workspace...
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-4">
+            <p className="text-sm font-medium text-rose-700">
+              Could not load Mail &amp; Webmail workspace.
+            </p>
+            <button
+              type="button"
+              onClick={() => void loadMailData()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Retry
+            </button>
+          </div>
+        )}
       </div>
     );
   }
