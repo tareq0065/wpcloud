@@ -517,3 +517,57 @@ test("configurePanelDomainsNginxAndSsl and issueMailHostnameSsl validate and rel
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("importWordPressSiteData validates uploadsDir containment inside data/uploads", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "wpcloud-import-dir-"));
+  try {
+    const engine = new AgentEngine({ wpcloudRoot: tmpRoot, dryRun: true });
+    await engine.ensureDirectoryLayout();
+
+    const baseParams = {
+      domain: "client.org",
+      linuxUser: "wp_clientorg",
+      dbName: "wp_clientorg",
+      dbUser: "u_clientorg",
+      dbPassword: "db_secret_password",
+      tablePrefix: "wp_",
+      filesArchiveName: "backup.zip",
+      sqlDumpName: "dump.sql",
+    };
+
+    // Default uploadsDir and per-user subdirectory inside data/uploads succeed
+    await engine.importWordPressSiteData(baseParams);
+    await engine.importWordPressSiteData({
+      ...baseParams,
+      uploadsDir: path.join(tmpRoot, "data", "uploads", "usr_123"),
+    });
+
+    // UploadsDir outside data/uploads must be rejected
+    await assert.rejects(
+      () =>
+        engine.importWordPressSiteData({
+          ...baseParams,
+          uploadsDir: path.join(tmpRoot, "sites"),
+        }),
+      /SAFETY GUARD|uploadsDir/i
+    );
+    await assert.rejects(
+      () =>
+        engine.importWordPressSiteData({
+          ...baseParams,
+          uploadsDir: "/etc",
+        }),
+      /SAFETY GUARD|uploadsDir/i
+    );
+    await assert.rejects(
+      () =>
+        engine.importWordPressSiteData({
+          ...baseParams,
+          uploadsDir: "../../etc",
+        }),
+      /SAFETY GUARD|uploadsDir/i
+    );
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

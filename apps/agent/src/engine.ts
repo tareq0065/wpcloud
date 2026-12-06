@@ -165,13 +165,30 @@ export class AgentEngine {
     );
   }
 
-  private resolveUploadPath(fileName: string): string {
+  private resolveSafeUploadsDir(uploadsDir?: string): string {
+    const baseUploadsDir = this.resolveSafePathInsideRoot("data", "uploads");
+    if (!uploadsDir || !uploadsDir.trim()) {
+      return baseUploadsDir;
+    }
+    const candidate = path.resolve(baseUploadsDir, uploadsDir);
+    const rel = path.relative(baseUploadsDir, candidate);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(
+        `SAFETY GUARD: Refusing uploadsDir outside data/uploads (${uploadsDir})`
+      );
+    }
+    return rel === ""
+      ? baseUploadsDir
+      : this.resolveSafePathInsideRoot("data", "uploads", rel);
+  }
+
+  private resolveUploadPath(fileName: string, uploadsDir?: string): string {
     if (!fileName || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(fileName)) {
       throw new Error(`Invalid upload filename: ${fileName}`);
     }
-    const uploadsDir = path.resolve(this.wpcloudRoot, "data", "uploads");
-    const resolved = path.resolve(uploadsDir, fileName);
-    if (!resolved.startsWith(uploadsDir + path.sep)) {
+    const safeUploadsDir = this.resolveSafeUploadsDir(uploadsDir);
+    const resolved = path.resolve(safeUploadsDir, fileName);
+    if (!resolved.startsWith(safeUploadsDir + path.sep)) {
       throw new Error("Path traversal detected in upload filename");
     }
     return resolved;
@@ -724,16 +741,18 @@ export class AgentEngine {
     tablePrefix: string;
     filesArchiveName: string;
     sqlDumpName: string;
+    uploadsDir?: string;
     replaceDomain?: boolean;
     oldDomain?: string;
   }): Promise<void> {
     const siteRoot = path.join(this.wpcloudRoot, "sites", params.domain);
     const publicDir = path.join(siteRoot, "public");
+    this.resolveSafeUploadsDir(params.uploadsDir);
     const archivePath = params.filesArchiveName
-      ? this.resolveUploadPath(params.filesArchiveName)
+      ? this.resolveUploadPath(params.filesArchiveName, params.uploadsDir)
       : "";
     const sqlPath = params.sqlDumpName
-      ? this.resolveUploadPath(params.sqlDumpName)
+      ? this.resolveUploadPath(params.sqlDumpName, params.uploadsDir)
       : "";
 
     if (this.isDryRun) {
