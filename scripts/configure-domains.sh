@@ -168,9 +168,17 @@ if [[ -z "${VPS_IPV4}" && "${WPCLOUD_DRY_RUN:-0}" != "1" ]]; then
   VPS_IPV4="$(curl -4 -fsSL --max-time 5 https://ifconfig.me 2>/dev/null || hostname -I 2>/dev/null | awk '{print $1}' || true)"
 fi
 
-DEFAULT_ADMIN_DOMAIN="$(trim_lower "${WPCLOUD_ADMIN_DOMAIN:-${EXISTING_ADMIN_DOMAIN}}")"
-DEFAULT_PORTAL_DOMAIN="$(trim_lower "${WPCLOUD_PORTAL_DOMAIN:-${EXISTING_PORTAL_DOMAIN}}")"
-DEFAULT_SSL_EMAIL="$(trim_value "${WPCLOUD_SSL_EMAIL:-${EXISTING_SSL_EMAIL}}")"
+EXPLICIT_ADMIN_DOMAIN="$(trim_lower "${WPCLOUD_ADMIN_DOMAIN:-}")"
+EXPLICIT_PORTAL_DOMAIN="$(trim_lower "${WPCLOUD_PORTAL_DOMAIN:-}")"
+EXPLICIT_SSL_EMAIL="$(trim_value "${WPCLOUD_SSL_EMAIL:-}")"
+HAS_EXPLICIT_DOMAIN_ENV=0
+if [[ -n "${EXPLICIT_ADMIN_DOMAIN}" || -n "${EXPLICIT_PORTAL_DOMAIN}" ]]; then
+  HAS_EXPLICIT_DOMAIN_ENV=1
+fi
+
+DEFAULT_ADMIN_DOMAIN="${EXPLICIT_ADMIN_DOMAIN:-${EXISTING_ADMIN_DOMAIN}}"
+DEFAULT_PORTAL_DOMAIN="${EXPLICIT_PORTAL_DOMAIN:-${EXISTING_PORTAL_DOMAIN}}"
+DEFAULT_SSL_EMAIL="${EXPLICIT_SSL_EMAIL:-${EXISTING_SSL_EMAIL}}"
 
 ADMIN_DOMAIN=""
 PORTAL_DOMAIN=""
@@ -182,6 +190,18 @@ print_fallback_notice() {
   echo "    https://${VPS_IPV4:-YOUR_VPS_IP}:${PANEL_PORT}"
   echo "  • Whenever your DNS A records are ready, run: sudo wpcloud configure-domains"
 }
+
+if [[ "${WPCLOUD_SKIP_DOMAIN_PROMPT:-0}" == "1" && "${HAS_EXPLICIT_DOMAIN_ENV}" -eq 0 ]]; then
+  echo ""
+  echo "  • Skipping panel domain configuration (WPCLOUD_SKIP_DOMAIN_PROMPT=1; existing config preserved)."
+  if [[ -n "${EXISTING_ADMIN_DOMAIN}" && -n "${EXISTING_PORTAL_DOMAIN}" ]]; then
+    echo "  • Existing configured domains: ${EXISTING_ADMIN_DOMAIN}, ${EXISTING_PORTAL_DOMAIN}"
+  else
+    echo "  • Fallback IP HTTPS: https://${VPS_IPV4:-YOUR_VPS_IP}:${PANEL_PORT}"
+  fi
+  echo "  • Run 'sudo wpcloud configure-domains' anytime to configure or re-issue SSL."
+  exit 0
+fi
 
 if [[ -t 0 && "${WPCLOUD_SKIP_DOMAIN_PROMPT:-0}" != "1" ]]; then
   echo ""
@@ -279,25 +299,34 @@ else
     print_fallback_notice
     exit 0
   fi
+
+  non_interactive_issue=""
   if [[ -z "${ADMIN_DOMAIN}" || -z "${PORTAL_DOMAIN}" ]]; then
-    echo "[ERROR] Both WPCLOUD_ADMIN_DOMAIN and WPCLOUD_PORTAL_DOMAIN must be configured together." >&2
-    exit 1
+    non_interactive_issue="Both adminDomain and portalDomain must be configured together."
+  elif ! is_valid_hostname "${ADMIN_DOMAIN}"; then
+    non_interactive_issue="Invalid Admin Panel domain '${ADMIN_DOMAIN}'."
+  elif ! is_valid_hostname "${PORTAL_DOMAIN}"; then
+    non_interactive_issue="Invalid Customer Portal domain '${PORTAL_DOMAIN}'."
+  elif [[ "${ADMIN_DOMAIN}" == "${PORTAL_DOMAIN}" ]]; then
+    non_interactive_issue="Admin Panel domain and Customer Portal domain must be distinct."
+  elif ! is_valid_email "${SSL_EMAIL}"; then
+    non_interactive_issue="A valid Let's Encrypt email is required."
   fi
-  if ! is_valid_hostname "${ADMIN_DOMAIN}"; then
-    echo "[ERROR] Invalid Admin Panel domain '${ADMIN_DOMAIN}'." >&2
-    exit 1
-  fi
-  if ! is_valid_hostname "${PORTAL_DOMAIN}"; then
-    echo "[ERROR] Invalid Customer Portal domain '${PORTAL_DOMAIN}'." >&2
-    exit 1
-  fi
-  if [[ "${ADMIN_DOMAIN}" == "${PORTAL_DOMAIN}" ]]; then
-    echo "[ERROR] Admin Panel domain and Customer Portal domain must be distinct." >&2
-    exit 1
-  fi
-  if ! is_valid_email "${SSL_EMAIL}"; then
-    echo "[ERROR] A valid Let's Encrypt email (WPCLOUD_SSL_EMAIL) is required." >&2
-    exit 1
+
+  if [[ -n "${non_interactive_issue}" ]]; then
+    explicit_invalid_email=0
+    if [[ -n "${EXPLICIT_SSL_EMAIL}" ]] && ! is_valid_email "${EXPLICIT_SSL_EMAIL}"; then
+      explicit_invalid_email=1
+    fi
+    if [[ "${HAS_EXPLICIT_DOMAIN_ENV}" -eq 1 || "${explicit_invalid_email}" -eq 1 ]]; then
+      echo "[ERROR] ${non_interactive_issue}" >&2
+      exit 1
+    fi
+    echo ""
+    echo "  [WARN] Skipping panel domain SSL configuration due to incomplete saved config: ${non_interactive_issue}"
+    echo "  • Existing config was preserved and fallback IP HTTPS remains active: https://${VPS_IPV4:-YOUR_VPS_IP}:${PANEL_PORT}"
+    echo "  • Run 'sudo wpcloud configure-domains' to complete dual-domain HTTPS setup."
+    exit 0
   fi
 fi
 
