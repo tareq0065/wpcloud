@@ -51,3 +51,7 @@ Thumbs.db
 # Testing & Coverage
 coverage/
 .nyc_output/
+
+# Agent scratch & worktrees
+.superpowers/
+.worktrees/
