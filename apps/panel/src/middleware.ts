@@ -1,24 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { classifySurface, evaluateSurfaceRoute } from "@/lib/surface";
-
-function buildPublicOrigin(req: NextRequest): string {
-  const protoHeader = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
-  const hostHeader =
-    req.headers.get("x-forwarded-host")?.split(",")[0]?.trim() ||
-    req.headers.get("host")?.trim();
-
-  const validProto = protoHeader === "http" || protoHeader === "https" ? protoHeader : null;
-  const validHost =
-    hostHeader && /^[a-z0-9.\[\]:-]+$/i.test(hostHeader) ? hostHeader : null;
-
-  if (validProto && validHost) {
-    return `${validProto}://${validHost}`;
-  }
-  if (validHost) {
-    return `${req.nextUrl.protocol}//${validHost}`;
-  }
-  return req.nextUrl.origin;
-}
+import {
+  buildPublicOrigin,
+  classifySurface,
+  evaluateSurfaceRoute,
+} from "@/lib/surface";
 
 function notFoundResponse(pathname: string): NextResponse {
   if (pathname.startsWith("/api/")) {
@@ -45,9 +30,12 @@ export function middleware(req: NextRequest) {
   const { surface, boundWebmailDomain } = classifySurface({
     surfaceHeader,
     webmailDomainHeader: req.headers.get("x-wpcloud-webmail-domain"),
-    host: req.headers.get("x-forwarded-host") ?? req.headers.get("host"),
+    host: req.headers.get("host"),
     pathname,
     searchDomain: req.nextUrl.searchParams.get("domain"),
+    referer: req.headers.get("referer"),
+    hasAdminCookie: Boolean(req.cookies.get("wpcloud_admin_session")?.value),
+    hasUserCookie: Boolean(req.cookies.get("wpcloud_user_session")?.value),
     isProd,
   });
 
@@ -70,7 +58,18 @@ export function middleware(req: NextRequest) {
   }
 
   if (decision.action === "redirect" && decision.target) {
-    const redirectUrl = new URL(decision.target, buildPublicOrigin(req));
+    const publicOrigin = buildPublicOrigin({
+      host: req.headers.get("host"),
+      forwardedProto: req.headers.get("x-forwarded-proto"),
+      fallbackProtocol: req.nextUrl.protocol,
+      fallbackOrigin: req.nextUrl.origin,
+    });
+    let redirectUrl: URL;
+    try {
+      redirectUrl = new URL(decision.target, publicOrigin);
+    } catch {
+      redirectUrl = new URL(decision.target, req.nextUrl.origin);
+    }
     return NextResponse.redirect(redirectUrl);
   }
 

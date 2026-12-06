@@ -17,7 +17,11 @@ import {
   generatePasswordResetToken,
   hashPasswordResetToken,
 } from "../src/lib/auth-core.ts";
-import { classifySurface, evaluateSurfaceRoute } from "../src/lib/surface.ts";
+import {
+  buildPublicOrigin,
+  classifySurface,
+  evaluateSurfaceRoute,
+} from "../src/lib/surface.ts";
 import { resolvePanelBinding } from "../src/lib/server-binding.mjs";
 
 test("cookie names and isolated admin vs customer token verification", () => {
@@ -127,7 +131,7 @@ test("evaluateSurfaceRoute enforces strict portal, webmail, and admin route boun
   assert.deepEqual(evaluateSurfaceRoute("portal", "/admin"), { action: "not_found" });
   assert.deepEqual(evaluateSurfaceRoute("portal", "/admin/users"), { action: "not_found" });
   assert.deepEqual(evaluateSurfaceRoute("portal", "/api/admin/users"), { action: "not_found" });
-  assert.deepEqual(evaluateSurfaceRoute("portal", "/api/overview"), { action: "not_found" });
+  assert.deepEqual(evaluateSurfaceRoute("portal", "/api/overview"), { action: "allow" });
   assert.deepEqual(evaluateSurfaceRoute("portal", "/mail"), { action: "not_found" });
   assert.deepEqual(evaluateSurfaceRoute("portal", "/api/webmail"), { action: "not_found" });
   assert.deepEqual(evaluateSurfaceRoute("portal", "/"), {
@@ -157,6 +161,7 @@ test("evaluateSurfaceRoute enforces strict portal, webmail, and admin route boun
   assert.deepEqual(evaluateSurfaceRoute("webmail", "/login"), { action: "not_found" });
   assert.deepEqual(evaluateSurfaceRoute("webmail", "/api/auth"), { action: "not_found" });
   assert.deepEqual(evaluateSurfaceRoute("webmail", "/api/mail"), { action: "not_found" });
+  assert.deepEqual(evaluateSurfaceRoute("webmail", "/api/overview"), { action: "not_found" });
 
   // Admin rules
   assert.deepEqual(evaluateSurfaceRoute("admin", "/login"), {
@@ -273,6 +278,137 @@ test("classifySurface trusts nginx headers in prod and falls back safely before 
       isProd: false,
     }),
     { surface: "portal", boundWebmailDomain: null }
+  );
+
+  // Local dev shared API routes (/api/overview, /api/sites*, /api/mail*, /api/upload*)
+  assert.deepEqual(
+    classifySurface({
+      host: "localhost:7070",
+      pathname: "/api/overview",
+      referer: "http://localhost:7070/admin",
+      isProd: false,
+    }),
+    { surface: "admin", boundWebmailDomain: null }
+  );
+  assert.deepEqual(
+    classifySurface({
+      host: "localhost:7070",
+      pathname: "/api/sites/site_1",
+      referer: "http://localhost:7070/admin/sites/site_1",
+      hasAdminCookie: true,
+      hasUserCookie: true,
+      isProd: false,
+    }),
+    { surface: "admin", boundWebmailDomain: null }
+  );
+  assert.deepEqual(
+    classifySurface({
+      host: "localhost:7070",
+      pathname: "/api/mail",
+      referer: "http://localhost:7070/mail-server",
+      hasAdminCookie: true,
+      hasUserCookie: false,
+      isProd: false,
+    }),
+    { surface: "portal", boundWebmailDomain: null }
+  );
+  assert.deepEqual(
+    classifySurface({
+      host: "localhost:7070",
+      pathname: "/api/overview",
+      hasAdminCookie: true,
+      hasUserCookie: false,
+      isProd: false,
+    }),
+    { surface: "admin", boundWebmailDomain: null }
+  );
+  assert.deepEqual(
+    classifySurface({
+      host: "localhost:7070",
+      pathname: "/api/upload",
+      hasAdminCookie: true,
+      hasUserCookie: true,
+      isProd: false,
+    }),
+    { surface: "portal", boundWebmailDomain: null }
+  );
+
+  // Production strictly trusts ONLY X-WPCloud-Surface even if referer/cookies suggest admin
+  assert.deepEqual(
+    classifySurface({
+      surfaceHeader: "portal",
+      host: "portal.example.com",
+      pathname: "/api/overview",
+      referer: "https://admin.example.com/admin",
+      hasAdminCookie: true,
+      hasUserCookie: false,
+      isProd: true,
+    }),
+    { surface: "portal", boundWebmailDomain: null }
+  );
+});
+
+test("buildPublicOrigin ignores X-Forwarded-Host and rejects degenerate hosts without throwing", () => {
+  assert.equal(
+    buildPublicOrigin({
+      host: "portal.example.com",
+      forwardedHost: "attacker.example",
+      forwardedProto: "https",
+      fallbackProtocol: "http:",
+      fallbackOrigin: "http://127.0.0.1:7070",
+    }),
+    "https://portal.example.com"
+  );
+
+  assert.equal(
+    buildPublicOrigin({
+      host: "203.0.113.10:7070",
+      forwardedProto: null,
+      fallbackProtocol: "https:",
+      fallbackOrigin: "https://127.0.0.1:7070",
+    }),
+    "https://203.0.113.10:7070"
+  );
+
+  assert.equal(
+    buildPublicOrigin({
+      host: "[::1]:7070",
+      forwardedProto: "http",
+      fallbackProtocol: "http:",
+      fallbackOrigin: "http://127.0.0.1:7070",
+    }),
+    "http://[::1]:7070"
+  );
+
+  for (const badHost of [
+    "...",
+    "-",
+    "a..b",
+    "-bad.example",
+    "user@attacker.example",
+    ":7070",
+    "portal.example.com:99999",
+    "portal.example.com/evil",
+  ]) {
+    assert.equal(
+      buildPublicOrigin({
+        host: badHost,
+        forwardedProto: "https",
+        fallbackProtocol: "http:",
+        fallbackOrigin: "http://127.0.0.1:7070",
+      }),
+      "http://127.0.0.1:7070"
+    );
+  }
+
+  assert.equal(
+    buildPublicOrigin({
+      host: "portal.example.com",
+      forwardedProto: "javascript",
+      fallbackProtocol: "https:",
+      fallbackOrigin: "https://127.0.0.1:7070",
+    }),
+    "https://portal.example.com"
   );
 });
 
