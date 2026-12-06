@@ -6,8 +6,6 @@ import {
   ADMIN_SESSION_COOKIE,
   createAdminSessionToken,
   generateTotpCode,
-  generateTotpSecret,
-  hashPassword,
   LEGACY_SESSION_COOKIE,
   verifyAdminSessionToken,
   verifyPassword,
@@ -24,7 +22,8 @@ import {
 import {
   applyPanelDomainsAndSsl,
   getDb,
-  saveDb,
+  setAdminTotpEnabled,
+  updateAdminPassword,
   updatePanelSettings,
 } from "@/lib/store";
 
@@ -309,56 +308,52 @@ export async function PUT(req: NextRequest) {
         warnings: result.warnings,
       };
 
-      return NextResponse.json({
+      const isTestRunner = Boolean(
+        process.env.NODE_TEST_CONTEXT ||
+          process.env.WPCLOUD_DRY_RUN === "1" ||
+          process.execArgv.includes("--test")
+      );
+      const panelRestartScheduled =
+        sslResult.adminSslReady &&
+        process.env.NODE_ENV === "production" &&
+        process.platform === "linux" &&
+        !isTestRunner;
+
+      const response = NextResponse.json({
         ok: true,
         settings: sanitizeAdminSettings(result.settings),
         sslResult,
         ...sslResult,
+        panelRestartScheduled,
       });
+
+      if (panelRestartScheduled) {
+        const timer = setTimeout(() => {
+          process.exit(0);
+        }, 350);
+        timer.unref?.();
+      }
+
+      return response;
     }
 
     if (body.action === "change_password") {
       const currentPassword = String(body.currentPassword || "");
       const newPassword = String(body.newPassword || "");
 
-      if (!newPassword || newPassword.length < 8 || newPassword.length > 128) {
-        return NextResponse.json(
-          { error: "New password must be between 8 and 128 characters." },
-          { status: 400 }
-        );
-      }
-
-      const db = await getDb();
-      if (
-        !currentPassword ||
-        !verifyPassword(currentPassword, db.settings.adminPasswordHash)
-      ) {
-        return NextResponse.json(
-          { error: "Current admin password is incorrect." },
-          { status: 403 }
-        );
-      }
-
-      db.settings.adminPasswordHash = hashPassword(newPassword);
-      await saveDb(db);
+      await updateAdminPassword(currentPassword, newPassword);
       return NextResponse.json({ ok: true });
     }
 
     if (body.action === "toggle_totp") {
-      const db = await getDb();
-      if (!db.settings.totpSecret) {
-        db.settings.totpSecret = generateTotpSecret();
-      }
-      db.settings.totpEnabled =
-        typeof body.totpEnabled === "boolean"
-          ? body.totpEnabled
-          : !db.settings.totpEnabled;
-      await saveDb(db);
+      const updated = await setAdminTotpEnabled(
+        typeof body.totpEnabled === "boolean" ? body.totpEnabled : undefined
+      );
       return NextResponse.json({
         ok: true,
-        totpEnabled: db.settings.totpEnabled,
-        totpSecret: db.settings.totpSecret,
-        currentDemoCode: generateTotpCode(db.settings.totpSecret),
+        totpEnabled: updated.totpEnabled,
+        totpSecret: updated.totpSecret,
+        currentDemoCode: generateTotpCode(updated.totpSecret),
       });
     }
 

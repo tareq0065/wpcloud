@@ -14,6 +14,8 @@ import {
   generateNginxSiteConfig,
   generatePhpFpmPoolConfig,
   UpdateUserInputSchema,
+  WpCliOperationSchema,
+  WpCliParamsSchema,
   type AgentJob,
   type CreateSiteInput,
   type CreateUserInput,
@@ -27,6 +29,8 @@ import {
   type SiteRecord,
   type UpdateUserInput,
   type UserRecord,
+  type WpCliOperation,
+  type WpCliParams,
   type WpSmtpConfig,
 } from "@wpcloud/shared";
 import {
@@ -1215,6 +1219,64 @@ export async function updateCustomerPassword(
   });
 }
 
+export async function updateAdminPassword(
+  currentPassword: string,
+  newPassword: string
+): Promise<void> {
+  if (!newPassword || newPassword.length < 8 || newPassword.length > 128) {
+    throw createHttpError(
+      "New password must be between 8 and 128 characters.",
+      400
+    );
+  }
+
+  return withDbLock(async () => {
+    const db = await getDb();
+    if (
+      !currentPassword ||
+      !verifyPassword(currentPassword, db.settings.adminPasswordHash)
+    ) {
+      throw createHttpError("Current admin password is incorrect.", 403);
+    }
+
+    db.settings.adminPasswordHash = hashPassword(newPassword);
+    await saveDbUnlocked(db);
+  });
+}
+
+export async function setAdminTotpEnabled(
+  totpEnabled?: boolean
+): Promise<{ totpEnabled: boolean; totpSecret: string }> {
+  return withDbLock(async () => {
+    const db = await getDb();
+    if (!db.settings.totpSecret) {
+      db.settings.totpSecret = generateTotpSecret();
+    }
+    db.settings.totpEnabled =
+      typeof totpEnabled === "boolean"
+        ? totpEnabled
+        : !db.settings.totpEnabled;
+    await saveDbUnlocked(db);
+    return {
+      totpEnabled: db.settings.totpEnabled,
+      totpSecret: db.settings.totpSecret,
+    };
+  });
+}
+
+export async function recordCustomerLastLogin(
+  userId: string
+): Promise<UserRecord | null> {
+  return withDbLock(async () => {
+    const db = await getDb();
+    const stored = db.users.find((u) => u.id === userId);
+    if (!stored) return null;
+    stored.lastLoginAt = new Date().toISOString();
+    await saveDbUnlocked(db);
+    return stored;
+  });
+}
+
 // ============================================================================
 // Panel Settings & Domain Configuration Helpers
 // ============================================================================
@@ -1749,7 +1811,16 @@ async function assertProvisioningQuotaAndDomainAvailable(params: {
     }
   }
 
-  if (db.sites.some((s) => s.domain === domain)) {
+  const wwwDomain = `www.${domain}`;
+
+  if (
+    db.sites.some(
+      (s) =>
+        s.domain === domain ||
+        s.domain === wwwDomain ||
+        s.aliases.includes(domain)
+    )
+  ) {
     throw createHttpError(
       `Site ${domain} is already managed in WPCloud.`,
       409
@@ -1764,9 +1835,29 @@ async function assertProvisioningQuotaAndDomainAvailable(params: {
     );
   }
 
+  for (const md of db.mailServer.domains) {
+    const mailHost = (md.mailHostname || `mail.${md.domain}`).toLowerCase();
+    const webmailHost = (
+      md.webmailHostname || `webmail.${md.domain}`
+    ).toLowerCase();
+    if (
+      domain === mailHost ||
+      domain === webmailHost ||
+      wwwDomain === mailHost ||
+      wwwDomain === webmailHost
+    ) {
+      throw createHttpError(
+        `Collision Guard: ${domain} conflicts with mail/webmail hostname for ${md.domain}.`,
+        409
+      );
+    }
+  }
+
+  const adminDom = (db.settings.adminDomain || "").trim().toLowerCase();
+  const portalDom = (db.settings.portalDomain || "").trim().toLowerCase();
   if (
-    domain === db.settings.adminDomain ||
-    domain === db.settings.portalDomain
+    (adminDom && (domain === adminDom || wwwDomain === adminDom)) ||
+    (portalDom && (domain === portalDom || wwwDomain === portalDom))
   ) {
     throw createHttpError(
       `Collision Guard: ${domain} is reserved for the WPCloud panel.`,
@@ -1775,7 +1866,10 @@ async function assertProvisioningQuotaAndDomainAvailable(params: {
   }
 
   const externalCheck = await engine.inspectExternalNginxDomains();
-  if (externalCheck.externalDomains.includes(domain)) {
+  if (
+    externalCheck.externalDomains.includes(domain) ||
+    externalCheck.externalDomains.includes(wwwDomain)
+  ) {
     throw createHttpError(
       `Non-Interference Guard: ${domain} is already served by an existing external Nginx vhost on this VPS. WPCloud will not overwrite it.`,
       409
@@ -2465,17 +2559,33 @@ export async function updateSiteSmtpConfig(
  */
 export async function executeSiteWpCli(
   siteId: string,
-  operation:
-    | "update_core"
-    | "update_plugins"
-    | "flush_cache"
-    | "reset_admin_password"
-    | "search_replace"
-    | "maintenance_on"
-    | "maintenance_off",
-  params?: { newPassword?: string; fromUrl?: string; toUrl?: string },
+  operation: WpCliOperation,
+  params?: WpCliParams,
   actor: Actor = DEFAULT_ADMIN_ACTOR
 ): Promise<{ output: string }> {
+  const opResult = WpCliOperationSchema.safeParse(operation);
+  if (!opResult.success) {
+    throw createHttpError(
+      opResult.error.issues.map((i) => i.message).join("; ") ||
+        "Invalid WP-CLI operation.",
+      400
+    );
+  }
+  const parsedOp = opResult.data;
+
+  let parsedParams: WpCliParams | undefined;
+  if (params !== undefined) {
+    const paramResult = WpCliParamsSchema.safeParse(params);
+    if (!paramResult.success) {
+      throw createHttpError(
+        paramResult.error.issues.map((i) => i.message).join("; ") ||
+          "Invalid WP-CLI parameters.",
+        400
+      );
+    }
+    parsedParams = paramResult.data;
+  }
+
   return withDbLock(async () => {
     const db = await getDb();
     const engine = getAgentEngine();
@@ -2487,7 +2597,7 @@ export async function executeSiteWpCli(
     let args: string[] = [];
     let summary = "";
 
-    switch (operation) {
+    switch (parsedOp) {
       case "update_core":
         args = [
           "core",
@@ -2507,8 +2617,20 @@ export async function executeSiteWpCli(
         summary = `Success: Object cache & permalink rewrite rules flushed for ${site.domain}.`;
         break;
       case "reset_admin_password": {
+        if (parsedParams?.newPassword !== undefined) {
+          if (
+            typeof parsedParams.newPassword !== "string" ||
+            parsedParams.newPassword.length < 8 ||
+            parsedParams.newPassword.length > 128
+          ) {
+            throw createHttpError(
+              "New password must be between 8 and 128 characters.",
+              400
+            );
+          }
+        }
         const pass =
-          params?.newPassword ||
+          parsedParams?.newPassword ||
           `WP_${crypto.randomBytes(6).toString("base64url")}!9`;
         args = [
           "user",
@@ -2526,23 +2648,33 @@ export async function executeSiteWpCli(
         break;
       }
       case "search_replace": {
-        if (!params?.fromUrl || !params?.toUrl) {
+        const fromUrl = parsedParams?.fromUrl?.trim() || "";
+        const toUrl = parsedParams?.toUrl?.trim() || "";
+        if (!fromUrl || !toUrl) {
           throw createHttpError(
             "Both source and target strings are required",
             400
           );
         }
+        if (fromUrl.startsWith("-") || toUrl.startsWith("-")) {
+          throw createHttpError(
+            "Search and replace strings cannot start with '-'",
+            400
+          );
+        }
+        // WP-CLI's Configurator::extract_assoc() does not strip POSIX "--" and treats it as
+        // positional <old>; rejecting leading '-' above blocks all flag/option injection.
         args = [
           "search-replace",
-          params.fromUrl,
-          params.toUrl,
+          fromUrl,
+          toUrl,
           "--all-tables",
           "--precise",
           `--path=${site.rootPath}`,
           "--skip-plugins",
           "--skip-themes",
         ];
-        summary = `Success: Replaced '${params.fromUrl}' -> '${params.toUrl}' across all tables (serialized-safe).`;
+        summary = `Success: Replaced '${fromUrl}' -> '${toUrl}' across all tables (serialized-safe).`;
         break;
       }
       case "maintenance_on":
@@ -2568,7 +2700,7 @@ export async function executeSiteWpCli(
     }
 
     const res = await engine.runWpCommandForSite(
-      `wp.${operation}`,
+      `wp.${parsedOp}`,
       site.linuxUser,
       args
     );
@@ -2863,6 +2995,8 @@ export async function addMailDomain(
 ): Promise<MailDomainRecord> {
   const ownerId = resolveTargetOwnerId(actor, targetOwnerId);
   const clean = DomainSchema.parse(domain);
+  const mailHostname = `mail.${clean}`;
+  const webmailHostname = `webmail.${clean}`;
 
   return withDbLock(async () => {
     const db = await getDb();
@@ -2875,12 +3009,82 @@ export async function addMailDomain(
       );
     }
 
+    for (const existingDom of db.mailServer.domains) {
+      const existingMailHost = (
+        existingDom.mailHostname || `mail.${existingDom.domain}`
+      ).toLowerCase();
+      const existingWebmailHost = (
+        existingDom.webmailHostname || `webmail.${existingDom.domain}`
+      ).toLowerCase();
+      if (
+        existingDom.domain === mailHostname ||
+        existingDom.domain === webmailHostname ||
+        existingMailHost === clean ||
+        existingWebmailHost === clean
+      ) {
+        throw createHttpError(
+          `Collision Guard: ${clean} conflicts with registered mail domain ${existingDom.domain}.`,
+          409
+        );
+      }
+    }
+
+    const adminDom = (db.settings.adminDomain || "").trim().toLowerCase();
+    const portalDom = (db.settings.portalDomain || "").trim().toLowerCase();
+    for (const candidate of [clean, mailHostname, webmailHostname]) {
+      if (
+        (adminDom && candidate === adminDom) ||
+        (portalDom && candidate === portalDom)
+      ) {
+        throw createHttpError(
+          `Collision Guard: ${candidate} is reserved for the WPCloud panel.`,
+          409
+        );
+      }
+    }
+
     const existingSite = db.sites.find((s) => s.domain === clean);
     if (existingSite && (existingSite.ownerId || "admin") !== ownerId) {
       throw createHttpError(
         `Domain ${clean} is owned by another account.`,
         403
       );
+    }
+
+    for (const site of db.sites) {
+      const siteWww = `www.${site.domain}`;
+      if (
+        site.domain === mailHostname ||
+        site.domain === webmailHostname ||
+        siteWww === mailHostname ||
+        siteWww === webmailHostname ||
+        site.aliases.includes(mailHostname) ||
+        site.aliases.includes(webmailHostname)
+      ) {
+        throw createHttpError(
+          `Collision Guard: ${mailHostname}/${webmailHostname} conflicts with managed WordPress site ${site.domain}.`,
+          409
+        );
+      }
+      if (
+        site.domain !== clean &&
+        (siteWww === clean || site.aliases.includes(clean))
+      ) {
+        throw createHttpError(
+          `Collision Guard: ${clean} conflicts with managed WordPress site ${site.domain}.`,
+          409
+        );
+      }
+    }
+
+    const externalCheck = await engine.inspectExternalNginxDomains();
+    for (const candidate of [clean, mailHostname, webmailHostname]) {
+      if (externalCheck.externalDomains.includes(candidate)) {
+        throw createHttpError(
+          `Non-Interference Guard: ${candidate} is already served by an existing external Nginx vhost on this VPS. WPCloud will not overwrite it.`,
+          409
+        );
+      }
     }
 
     if (ownerId !== "admin") {
@@ -2917,8 +3121,8 @@ export async function addMailDomain(
       id: makeEntityId("md"),
       ownerId,
       domain: clean,
-      mailHostname: `mail.${clean}`,
-      webmailHostname: `webmail.${clean}`,
+      mailHostname,
+      webmailHostname,
       dkimSelector,
       dkimPublicKey: publicKeyBase64,
       status: "pending_dns",
@@ -2930,13 +3134,41 @@ export async function addMailDomain(
   });
 }
 
+export function parseMailboxQuotaMb(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === "") {
+    return 5120;
+  }
+  if (typeof raw !== "number" && typeof raw !== "string") {
+    throw createHttpError(
+      "Mailbox quota (MB) must be a finite integer between 50 and 10000000.",
+      400
+    );
+  }
+  if (typeof raw === "string" && raw.trim() === "") {
+    return 5120;
+  }
+  const num = typeof raw === "number" ? raw : Number(raw.trim());
+  if (
+    !Number.isFinite(num) ||
+    !Number.isInteger(num) ||
+    num < 50 ||
+    num > 10_000_000
+  ) {
+    throw createHttpError(
+      "Mailbox quota (MB) must be a finite integer between 50 and 10000000.",
+      400
+    );
+  }
+  return num;
+}
+
 export async function createMailbox(
   params: {
     domainId: string;
     localPart: string;
     displayName: string;
     password: string;
-    quotaMb: number;
+    quotaMb?: number;
   },
   actor: Actor = DEFAULT_ADMIN_ACTOR
 ): Promise<MailboxRecord> {
@@ -2948,7 +3180,7 @@ export async function createMailbox(
     assertActorCanAccessOwner(actor, dom.ownerId);
 
     const ownerId = dom.ownerId || "admin";
-    let quotaMb = Math.max(50, Number(params.quotaMb || 5120));
+    let quotaMb = parseMailboxQuotaMb(params.quotaMb);
 
     if (ownerId !== "admin") {
       const owner = db.users.find((u) => u.id === ownerId);
@@ -2969,12 +3201,18 @@ export async function createMailbox(
       }
     }
 
-    const localClean = params.localPart
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]/g, "");
-    if (!localClean) {
-      throw createHttpError("Enter a valid mailbox username (e.g. me).", 400);
+    const localClean = params.localPart.trim().toLowerCase();
+    if (
+      !localClean ||
+      localClean === "." ||
+      localClean === ".." ||
+      localClean.includes("..") ||
+      !/^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/.test(localClean)
+    ) {
+      throw createHttpError(
+        "Enter a valid mailbox username (1-64 lowercase letters, digits, ., _, - without '..').",
+        400
+      );
     }
     if (!params.password || params.password.length < 6) {
       throw createHttpError(

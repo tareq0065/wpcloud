@@ -534,7 +534,8 @@ chmod 600 "${WPCLOUD_ROOT}/data/panel-db.json" 2>/dev/null || true
 chmod 644 "${WPCLOUD_ROOT}/ssl/panel/cert.pem" 2>/dev/null || true
 chmod 600 "${WPCLOUD_ROOT}/ssl/panel/key.pem" 2>/dev/null || true
 systemctl daemon-reload
-systemctl enable --now wpcloud-agent.service wpcloud-panel.service
+systemctl enable wpcloud-agent.service wpcloud-panel.service
+systemctl restart wpcloud-agent.service wpcloud-panel.service
 
 if [[ "${INVOKING_USER}" != "root" && -d "${INVOKING_HOME}/.npm" ]] && find "${INVOKING_HOME}/.npm" -maxdepth 3 -user root -print -quit 2>/dev/null | grep -q .; then
   echo ""

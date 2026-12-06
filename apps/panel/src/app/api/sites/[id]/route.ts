@@ -5,6 +5,8 @@ import {
   CustomerPhpPoolOptionsSchema,
   NginxSiteOptionsSchema,
   PhpPoolOptionsSchema,
+  WpCliOperationSchema,
+  WpCliParamsSchema,
   WpSmtpConfigSchema,
 } from "@wpcloud/shared";
 import { verifyPassword } from "@/lib/auth";
@@ -22,16 +24,6 @@ import {
   updateSitePhpConfig,
   updateSiteSmtpConfig,
 } from "@/lib/store";
-
-const WpCliOperationSchema = z.enum([
-  "update_core",
-  "update_plugins",
-  "flush_cache",
-  "reset_admin_password",
-  "search_replace",
-  "maintenance_on",
-  "maintenance_off",
-]);
 
 export async function GET(
   req: NextRequest,
@@ -129,13 +121,18 @@ export async function PATCH(
     if (body.action === "wp_cli") {
       const operation = WpCliOperationSchema.parse(body.operation);
       const params =
-        body.params && typeof body.params === "object"
-          ? (body.params as {
-              newPassword?: string;
-              fromUrl?: string;
-              toUrl?: string;
-            })
-          : undefined;
+        body.params === undefined
+          ? undefined
+          : WpCliParamsSchema.parse(body.params);
+      if (
+        operation === "search_replace" &&
+        (!params?.fromUrl || !params?.toUrl)
+      ) {
+        return NextResponse.json(
+          { error: "Both source and target strings are required" },
+          { status: 400 }
+        );
+      }
       const res = await executeSiteWpCli(id, operation, params, auth.actor);
       return NextResponse.json({ ok: true, ...res });
     }

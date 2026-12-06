@@ -50,6 +50,11 @@ export default function AdminSettingsPage() {
     portalSslReady: boolean;
     warnings: string[];
   } | null>(null);
+  const [panelRestartNotice, setPanelRestartNotice] = useState<{
+    adminDomain: string;
+    portalDomain?: string;
+    portalSslReady?: boolean;
+  } | null>(null);
 
   // VPS Network, PTR & System Mail
   const [vpsIpv4, setVpsIpv4] = useState("");
@@ -115,6 +120,7 @@ export default function AdminSettingsPage() {
     e.preventDefault();
     setBusy("domains");
     setSslStatus(null);
+    setPanelRestartNotice(null);
     try {
       const res = await fetch("/api/admin/auth", {
         method: "PUT",
@@ -132,12 +138,28 @@ export default function AdminSettingsPage() {
         throw new Error(data.error || "Failed to configure panel domains");
       }
       setSslStatus(data.sslResult || null);
-      notify(
-        data.adminSslReady && data.portalSslReady
-          ? "Configured Panel Domains & issued Let's Encrypt HTTPS!"
-          : "Saved Panel Domains & Nginx ACME configs (check SSL status warnings)."
-      );
-      await loadSettings();
+      if (data.settings) {
+        setAdminDomain(data.settings.adminDomain || "");
+        setPortalDomain(data.settings.portalDomain || "");
+        setLetsencryptEmail(data.settings.letsencryptEmail || "");
+      }
+      if (data.panelRestartScheduled && data.settings?.adminDomain) {
+        setPanelRestartNotice({
+          adminDomain: data.settings.adminDomain,
+          portalDomain: data.settings.portalDomain,
+          portalSslReady: Boolean(data.portalSslReady),
+        });
+        notify(
+          "HTTPS certificate issued! Switching WPCloud Admin Panel to HTTPS on your new domain."
+        );
+      } else {
+        notify(
+          data.adminSslReady && data.portalSslReady
+            ? "Configured Panel Domains & issued Let's Encrypt HTTPS!"
+            : "Saved Panel Domains & Nginx ACME configs (check SSL status warnings)."
+        );
+        await loadSettings();
+      }
     } catch (err: unknown) {
       notify(
         err instanceof Error ? err.message : "Failed to apply domains",
@@ -391,6 +413,39 @@ export default function AdminSettingsPage() {
                   ))}
                 </ul>
               )}
+            </div>
+          )}
+
+          {panelRestartNotice && (
+            <div
+              role="status"
+              className="space-y-2 rounded-xl border border-emerald-300 bg-emerald-50 p-4 text-xs text-emerald-950"
+            >
+              <div className="flex items-center gap-2 font-semibold text-emerald-900">
+                <CheckCircle2
+                  className="h-4 w-4 shrink-0 text-emerald-600"
+                  aria-hidden="true"
+                />
+                Switching Admin Panel to HTTPS on your new domain
+              </div>
+              <p className="leading-relaxed text-emerald-900">
+                WPCloud is restarting onto loopback behind Nginx TLS. Continue to
+                your secure Admin Console in a couple of seconds:
+              </p>
+              <div className="flex flex-wrap items-center gap-3 pt-0.5">
+                <a
+                  href={`https://${panelRestartNotice.adminDomain}/admin/settings`}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 font-mono text-xs font-semibold text-white shadow-2xs transition hover:bg-emerald-600"
+                >
+                  https://{panelRestartNotice.adminDomain}/admin/settings →
+                </a>
+                {panelRestartNotice.portalSslReady &&
+                  panelRestartNotice.portalDomain && (
+                    <span className="font-mono text-[11px] text-emerald-800">
+                      Portal: https://{panelRestartNotice.portalDomain}
+                    </span>
+                  )}
+              </div>
             </div>
           )}
 

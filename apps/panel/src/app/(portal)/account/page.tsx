@@ -97,6 +97,7 @@ export default function CustomerAccountPage() {
   const { notify } = useToast();
   const [account, setAccount] = useState<AccountResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [clearingUploads, setClearingUploads] = useState<string | null>(null);
 
   // Change Password form
@@ -110,16 +111,17 @@ export default function CustomerAccountPage() {
 
   const loadAccount = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await fetch("/api/account");
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to load account");
       setAccount(data);
     } catch (err: unknown) {
-      notify(
-        err instanceof Error ? err.message : "Failed to load account details",
-        "error"
-      );
+      const msg =
+        err instanceof Error ? err.message : "Failed to load account details";
+      setLoadError(msg);
+      notify(msg, "error");
     } finally {
       setLoading(false);
     }
@@ -130,7 +132,12 @@ export default function CustomerAccountPage() {
   }, [loadAccount]);
 
   async function handleClearUploads(fileName?: string) {
-    const wasExceeded = Boolean(account?.limits.storageExceeded);
+    const wasExceeded = Boolean(
+      account?.limits.storageExceeded ||
+        (account &&
+          account.limits.storageLimitMb > 0 &&
+          account.limits.storageUsedMb > account.limits.storageLimitMb)
+    );
     setClearingUploads(fileName || "__all__");
     try {
       const url = fileName
@@ -209,7 +216,7 @@ export default function CustomerAccountPage() {
     }
   }
 
-  if (loading || !account) {
+  if (loading && !account) {
     return (
       <div className="rounded-2xl border border-slate-200/80 bg-white p-8 shadow-2xs">
         <div className="flex items-center gap-3 text-sm text-slate-500">
@@ -223,6 +230,40 @@ export default function CustomerAccountPage() {
     );
   }
 
+  if (!account) {
+    return (
+      <div
+        role="alert"
+        className="rounded-2xl border border-rose-200 bg-white p-8 shadow-2xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle
+              className="mt-0.5 h-5 w-5 shrink-0 text-rose-600"
+              aria-hidden="true"
+            />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Unable to load account details
+              </h2>
+              <p className="mt-1 text-xs text-rose-700">
+                {loadError || "An unexpected error occurred while fetching data."}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadAccount()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-indigo-500"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   const { user, limits, renewal, storageBreakdown, pendingUploads } = account;
   const storagePct =
     limits.storageLimitMb > 0
@@ -231,7 +272,10 @@ export default function CustomerAccountPage() {
           Math.round((limits.storageUsedMb / limits.storageLimitMb) * 100)
         )
       : 0;
-  const isExceeded = Boolean(limits.storageExceeded);
+  const isExceeded = Boolean(
+    limits.storageExceeded ||
+      (limits.storageLimitMb > 0 && limits.storageUsedMb > limits.storageLimitMb)
+  );
   const isNearLimit = !isExceeded && storagePct >= 85;
   const barColor = isExceeded
     ? "bg-rose-500"

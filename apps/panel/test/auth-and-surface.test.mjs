@@ -22,7 +22,10 @@ import {
   classifySurface,
   evaluateSurfaceRoute,
 } from "../src/lib/surface.ts";
-import { resolvePanelBinding } from "../src/lib/server-binding.mjs";
+import {
+  applyFallbackSurfaceHeaders,
+  resolvePanelBinding,
+} from "../src/lib/server-binding.mjs";
 
 test("cookie names and isolated admin vs customer token verification", () => {
   process.env.WPCLOUD_SESSION_SECRET = "test-secret-for-unit-tests-only-123456";
@@ -469,4 +472,55 @@ test("resolvePanelBinding stays on 0.0.0.0 fallback until config, nginx vhost, a
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("applyFallbackSurfaceHeaders strips spoofed portal/webmail headers on direct :7070 fallback in production", () => {
+  // Spoofed portal header on fallback listener is overwritten to admin and webmail domain deleted
+  const spoofPortalReq = {
+    url: "/api/auth",
+    socket: { remoteAddress: "198.51.100.42" },
+    headers: {
+      "x-wpcloud-surface": "portal",
+      "x-wpcloud-webmail-domain": "victim.example",
+    },
+  };
+  applyFallbackSurfaceHeaders(spoofPortalReq, { dev: false, behindNginx: false });
+  assert.equal(spoofPortalReq.headers["x-wpcloud-surface"], "admin");
+  assert.equal(spoofPortalReq.headers["x-wpcloud-webmail-domain"], undefined);
+
+  // Spoofed webmail header on fallback listener is overwritten to admin
+  const spoofWebmailReq = {
+    url: "/api/webmail",
+    socket: { remoteAddress: "198.51.100.42" },
+    headers: {
+      "x-wpcloud-surface": "webmail",
+      "x-wpcloud-webmail-domain": "victim.example",
+    },
+  };
+  applyFallbackSurfaceHeaders(spoofWebmailReq, { dev: false, behindNginx: false });
+  assert.equal(spoofWebmailReq.headers["x-wpcloud-surface"], "admin");
+  assert.equal(spoofWebmailReq.headers["x-wpcloud-webmail-domain"], undefined);
+
+  // Behind Nginx, proxy headers are preserved
+  const nginxReq = {
+    url: "/dashboard",
+    socket: { remoteAddress: "127.0.0.1" },
+    headers: {
+      "x-wpcloud-surface": "portal",
+      "x-wpcloud-webmail-domain": "",
+    },
+  };
+  applyFallbackSurfaceHeaders(nginxReq, { dev: false, behindNginx: true });
+  assert.equal(nginxReq.headers["x-wpcloud-surface"], "portal");
+
+  // Loopback /api/internal/reconcile with internal secret drops any x-wpcloud-surface so reconcile works
+  const reconcileReq = {
+    url: "/api/internal/reconcile",
+    socket: { remoteAddress: "127.0.0.1" },
+    headers: {
+      "x-wpcloud-internal-secret": "secret-value",
+    },
+  };
+  applyFallbackSurfaceHeaders(reconcileReq, { dev: false, behindNginx: false });
+  assert.equal(reconcileReq.headers["x-wpcloud-surface"], undefined);
 });

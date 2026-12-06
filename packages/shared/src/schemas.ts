@@ -106,6 +106,54 @@ export const WpSmtpConfigSchema = z.object({
 });
 export type WpSmtpConfig = z.infer<typeof WpSmtpConfigSchema>;
 
+const noControlChars = (val: string) => !/[\u0000-\u001f\u007f]/.test(val);
+
+export const WpCliOperationSchema = z.enum([
+  "update_core",
+  "update_plugins",
+  "flush_cache",
+  "reset_admin_password",
+  "search_replace",
+  "maintenance_on",
+  "maintenance_off",
+]);
+export type WpCliOperation = z.infer<typeof WpCliOperationSchema>;
+
+export const WpCliParamsSchema = z
+  .object({
+    newPassword: z
+      .string()
+      .trim()
+      .min(8, "New password must be at least 8 characters")
+      .max(128, "New password must be at most 128 characters")
+      .refine(noControlChars, "Password cannot contain control characters")
+      .optional(),
+    fromUrl: z
+      .string()
+      .trim()
+      .min(1, "Source string is required")
+      .max(1024, "Source string is too long")
+      .refine(noControlChars, "Source string contains invalid control characters")
+      .refine(
+        (val) => !val.startsWith("-"),
+        "Source string cannot start with '-'"
+      )
+      .optional(),
+    toUrl: z
+      .string()
+      .trim()
+      .min(1, "Target string is required")
+      .max(1024, "Target string is too long")
+      .refine(noControlChars, "Target string contains invalid control characters")
+      .refine(
+        (val) => !val.startsWith("-"),
+        "Target string cannot start with '-'"
+      )
+      .optional(),
+  })
+  .strict();
+export type WpCliParams = z.infer<typeof WpCliParamsSchema>;
+
 export const CreateSiteInputSchema = z.object({
   domain: DomainSchema,
   siteTitle: z.string().trim().min(1).max(120).default("My WordPress Site"),

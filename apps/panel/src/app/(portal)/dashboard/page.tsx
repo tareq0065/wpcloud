@@ -62,19 +62,21 @@ export default function CustomerDashboardPage() {
   const { notify } = useToast();
   const [data, setData] = useState<PortalOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadDashboard = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await fetch("/api/overview");
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || "Failed to load dashboard");
       setData(json);
     } catch (err: unknown) {
-      notify(
-        err instanceof Error ? err.message : "Failed to load dashboard",
-        "error"
-      );
+      const msg =
+        err instanceof Error ? err.message : "Failed to load dashboard";
+      setLoadError(msg);
+      notify(msg, "error");
     } finally {
       setLoading(false);
     }
@@ -84,7 +86,7 @@ export default function CustomerDashboardPage() {
     void loadDashboard();
   }, [loadDashboard]);
 
-  if (loading || !data) {
+  if (loading && !data) {
     return (
       <div className="rounded-2xl border border-slate-200/80 bg-white p-8 shadow-2xs">
         <div className="flex items-center gap-3 text-sm text-slate-500">
@@ -93,6 +95,40 @@ export default function CustomerDashboardPage() {
             aria-hidden="true"
           />
           Loading your hosting dashboard...
+        </div>
+      </div>
+    );
+  }
+
+  if (!data) {
+    return (
+      <div
+        role="alert"
+        className="rounded-2xl border border-rose-200 bg-white p-8 shadow-2xs"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle
+              className="mt-0.5 h-5 w-5 shrink-0 text-rose-600"
+              aria-hidden="true"
+            />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900">
+                Unable to load your hosting dashboard
+              </h2>
+              <p className="mt-1 text-xs text-rose-700">
+                {loadError || "An unexpected error occurred while fetching data."}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void loadDashboard()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-indigo-500"
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            Retry
+          </button>
         </div>
       </div>
     );

@@ -4,7 +4,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import next from "next";
-import { resolvePanelBinding } from "./src/lib/server-binding.mjs";
+import {
+  applyFallbackSurfaceHeaders,
+  resolvePanelBinding,
+} from "./src/lib/server-binding.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -85,15 +88,18 @@ function startReconcileTimer({ isHttps }) {
   return timer;
 }
 
+function handleRequest(req, res) {
+  applyFallbackSurfaceHeaders(req, { dev, behindNginx: binding.behindNginx });
+  handle(req, res);
+}
+
 if (binding.useHttps) {
   const httpsOptions = {
     key: fs.readFileSync(binding.keyPath),
     cert: fs.readFileSync(binding.certPath),
   };
 
-  const server = https.createServer(httpsOptions, (req, res) => {
-    handle(req, res);
-  });
+  const server = https.createServer(httpsOptions, handleRequest);
 
   // If a browser connects using plain http://, redirect to https://
   server.on("clientError", (err, socket) => {
@@ -122,9 +128,7 @@ if (binding.useHttps) {
     startReconcileTimer({ isHttps: true });
   });
 } else {
-  const server = http.createServer((req, res) => {
-    handle(req, res);
-  });
+  const server = http.createServer(handleRequest);
 
   server.listen(port, hostname, () => {
     if (binding.behindNginx) {

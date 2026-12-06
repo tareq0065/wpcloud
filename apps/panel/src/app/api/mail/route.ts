@@ -17,6 +17,7 @@ import {
   getLiveMailServerState,
   issueMailDomainSsl,
   listMailResourcesForActor,
+  parseMailboxQuotaMb,
   runTitanImapSync,
   updateMailDeliveryMode,
   type Actor,
@@ -155,7 +156,7 @@ export async function POST(req: NextRequest) {
           localPart: String(body.localPart || ""),
           displayName: String(body.displayName || ""),
           password: String(body.password || ""),
-          quotaMb: Number(body.quotaMb || 5120),
+          quotaMb: parseMailboxQuotaMb(body.quotaMb),
         },
         auth.actor
       );

@@ -223,7 +223,7 @@ export class AgentEngine {
       clean === "." ||
       clean === ".." ||
       clean.includes("..") ||
-      !/^[a-z0-9._-]+$/.test(clean)
+      !/^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/.test(clean)
     ) {
       throw new Error(`Invalid mailbox local part: ${localPart}`);
     }
@@ -1366,7 +1366,18 @@ export class AgentEngine {
   // ============================================================================
 
   public getMailboxRoot(domain: string, localPart: string): string {
-    return path.join(this.wpcloudRoot, "mail", "mailboxes", domain, localPart);
+    const cleanDomain = this.validateDomainName(domain);
+    const cleanLocal = this.validateLocalPart(localPart);
+    const mailboxesBase = this.resolveSafePathInsideRoot("mail", "mailboxes");
+    const domainRoot = path.resolve(mailboxesBase, cleanDomain);
+    const mailboxRoot = path.resolve(domainRoot, cleanLocal);
+    if (
+      !domainRoot.startsWith(mailboxesBase + path.sep) ||
+      !mailboxRoot.startsWith(domainRoot + path.sep)
+    ) {
+      throw new Error(`SAFETY GUARD: Invalid mailbox path (${mailboxRoot})`);
+    }
+    return mailboxRoot;
   }
 
   public getMaildirRoot(domain: string, localPart: string): string {
@@ -1565,10 +1576,32 @@ export class AgentEngine {
     password: string;
     quotaMb: number;
   }): Promise<{ mailboxRoot: string; maildirRoot: string }> {
+    const cleanDomain = this.validateDomainName(params.domain);
+    const cleanLocal = this.validateLocalPart(params.localPart);
+    const cleanEmail = `${cleanLocal}@${cleanDomain}`;
+    if (params.email && params.email.trim().toLowerCase() !== cleanEmail) {
+      throw new Error(`Mailbox email (${params.email}) does not match ${cleanEmail}`);
+    }
+    if (
+      !Number.isFinite(params.quotaMb) ||
+      !Number.isInteger(params.quotaMb) ||
+      params.quotaMb < 1
+    ) {
+      throw new Error(`Invalid mailbox quotaMb: ${params.quotaMb}`);
+    }
+
     await this.ensureDirectoryLayout();
     const mailDir = path.join(this.wpcloudRoot, "mail");
-    const mailboxRoot = this.getMailboxRoot(params.domain, params.localPart);
-    const maildirRoot = this.getMaildirRoot(params.domain, params.localPart);
+    const mailboxesBase = this.resolveSafePathInsideRoot("mail", "mailboxes");
+    const mailboxRoot = this.getMailboxRoot(cleanDomain, cleanLocal);
+    if (
+      !path
+        .resolve(mailboxRoot)
+        .startsWith(path.resolve(mailboxesBase, cleanDomain) + path.sep)
+    ) {
+      throw new Error(`SAFETY GUARD: Invalid mailbox path (${mailboxRoot})`);
+    }
+    const maildirRoot = this.getMaildirRoot(cleanDomain, cleanLocal);
 
     await this.ensureMaildirFoldersExist(maildirRoot);
 
@@ -1579,12 +1612,12 @@ export class AgentEngine {
     try {
       passwdLines = (await fs.readFile(passwdPath, "utf8"))
         .split(/\r?\n/)
-        .filter((l) => l.trim().length > 0 && !l.startsWith(`${params.email}:`));
+        .filter((l) => l.trim().length > 0 && !l.startsWith(`${cleanEmail}:`));
     } catch {
       passwdLines = [];
     }
     passwdLines.push(
-      `${params.email}:${dovecotHash}:::::${mailboxRoot}::userdb_quota_rule=*:storage=${params.quotaMb}M`
+      `${cleanEmail}:${dovecotHash}:::::${mailboxRoot}::userdb_quota_rule=*:storage=${params.quotaMb}M`
     );
     await fs.writeFile(passwdPath, passwdLines.join("\n") + "\n", {
       encoding: "utf8",
@@ -1599,10 +1632,10 @@ export class AgentEngine {
     } catch {
       authMap = {};
     }
-    authMap[params.email.toLowerCase()] = {
+    authMap[cleanEmail] = {
       hash: this.hashWebmailPassword(params.password),
-      domain: params.domain,
-      localPart: params.localPart,
+      domain: cleanDomain,
+      localPart: cleanLocal,
     };
     await fs.writeFile(authPath, JSON.stringify(authMap, null, 2), {
       encoding: "utf8",
@@ -1620,8 +1653,8 @@ export class AgentEngine {
     } catch {
       domLines = [];
     }
-    if (!domLines.includes(params.domain.toLowerCase())) {
-      domLines.push(params.domain.toLowerCase());
+    if (!domLines.includes(cleanDomain)) {
+      domLines.push(cleanDomain);
       await fs.writeFile(domainsPath, domLines.join("\n") + "\n", "utf8");
     }
 
@@ -1630,11 +1663,11 @@ export class AgentEngine {
     try {
       vmapLines = (await fs.readFile(vmailboxPath, "utf8"))
         .split(/\r?\n/)
-        .filter((l) => l.trim().length > 0 && !l.startsWith(`${params.email} `));
+        .filter((l) => l.trim().length > 0 && !l.startsWith(`${cleanEmail} `));
     } catch {
       vmapLines = [];
     }
-    vmapLines.push(`${params.email} ${params.domain}/${params.localPart}/Maildir/`);
+    vmapLines.push(`${cleanEmail} ${cleanDomain}/${cleanLocal}/Maildir/`);
     await fs.writeFile(vmailboxPath, vmapLines.join("\n") + "\n", "utf8");
 
     if (!this.isDryRun) {
@@ -1660,10 +1693,10 @@ export class AgentEngine {
       timestamp: new Date().toISOString(),
       action: "mail.create_account",
       binary: "wpcloud-maildir",
-      args: ["provision", params.email, `quota=${params.quotaMb}M`],
+      args: ["provision", cleanEmail, `quota=${params.quotaMb}M`],
       dryRun: this.isDryRun,
       exitCode: 0,
-      stdout: `Provisioned Maildir & virtual auth for ${params.email}`,
+      stdout: `Provisioned Maildir & virtual auth for ${cleanEmail}`,
       stderr: "",
     };
     this.auditLog.unshift(auditEntry);
@@ -2110,14 +2143,30 @@ InternalHosts file:${trustedHostsPath}
         await this.runSafeCommand("mail.postmap_sni", "postmap", ["-F", `hash:${sniMapPath}`], {
           allowFail: true,
         });
-        updated = true;
       } catch {
         // sni_map not written yet
       }
-      if (reloadServices && updated) {
-        await this.runSafeCommand("mail.reload_dovecot_sni", "systemctl", ["reload", "dovecot"], {
-          allowFail: true,
-        });
+
+      const fallbackCert = path.join(this.wpcloudRoot, "ssl", "panel", "cert.pem");
+      const fallbackKey = path.join(this.wpcloudRoot, "ssl", "panel", "key.pem");
+      await this.runSafeCommand(
+        "mail.postfix_sni_reset",
+        "postconf",
+        [
+          "-e",
+          `smtpd_tls_cert_file=${fallbackCert}`,
+          `smtpd_tls_key_file=${fallbackKey}`,
+          "tls_server_sni_maps=",
+        ],
+        { allowFail: true }
+      );
+
+      if (reloadServices) {
+        if (updated) {
+          await this.runSafeCommand("mail.reload_dovecot_sni", "systemctl", ["reload", "dovecot"], {
+            allowFail: true,
+          });
+        }
         await this.runSafeCommand("mail.reload_postfix_sni", "systemctl", ["reload", "postfix"], {
           allowFail: true,
         });

@@ -488,6 +488,7 @@ test("admin auth, settings sync, TOTP, user lifecycle, and internal reconcile ro
     assert.equal(applyRes.status, 200);
     const applyData = await applyRes.json();
     assert.equal(applyData.ok, true);
+    assert.equal(applyData.panelRestartScheduled, false);
     assert.ok(applyData.sslResult);
 
     // Change password requires currentPassword
@@ -1558,5 +1559,129 @@ test("webmail route strictly enforces boundDomain across login, session, message
       })
     );
     assert.equal(forgedOnBeta.status, 401);
+
+    // I9: Non-empty bogus X-WPCloud-Surface rejected with 403, and suspended mailbox does NOT leak 403 before password verification
+    const bogusSurfaceRes = await webmailRoute.GET(
+      makeReq("/api/webmail?action=session", {
+        surface: "bogus",
+        webmailDomain: "alpha.example",
+      })
+    );
+    assert.equal(bogusSurfaceRes.status, 403);
+
+    const suspMb = await createMailbox(
+      {
+        domainId: domA.id,
+        localPart: "locked",
+        displayName: "Locked",
+        password: "LockedPassword1!",
+        quotaMb: 256,
+      },
+      adminActor
+    );
+    const dbSusp = await getDb();
+    const targetSusp = dbSusp.mailServer.mailboxes.find((m) => m.id === suspMb.id);
+    targetSusp.status = "suspended";
+    await saveDb(dbSusp);
+
+    const suspWrongPass = await webmailRoute.POST(
+      makeReq("/api/webmail", {
+        method: "POST",
+        surface: "webmail",
+        webmailDomain: "alpha.example",
+        json: {
+          action: "login",
+          email: "locked@alpha.example",
+          password: "WrongPassword!",
+        },
+      })
+    );
+    assert.equal(suspWrongPass.status, 401);
+
+    const suspValidPass = await webmailRoute.POST(
+      makeReq("/api/webmail", {
+        method: "POST",
+        surface: "webmail",
+        webmailDomain: "alpha.example",
+        json: {
+          action: "login",
+          email: "locked@alpha.example",
+          password: "LockedPassword1!",
+        },
+      })
+    );
+    assert.equal(suspValidPass.status, 403);
+  });
+});
+
+test("HTTP route validation blocks wp_cli flag injection and non-finite mailbox quotaMb", async () => {
+  await withTestEnv(async () => {
+    const adminActor = { role: "admin", id: "admin", username: "admin" };
+    const adminToken = createAdminSessionToken("admin");
+
+    const siteRes = await createNewWordPressSite(
+      {
+        domain: "wpcli-guard.example",
+        siteTitle: "WPCLI Guard",
+        wpAdminUser: "wpadmin",
+        wpAdminEmail: "admin@wpcli-guard.example",
+        nginxOptions: NginxSiteOptionsSchema.parse({}),
+        phpOptions: PhpPoolOptionsSchema.parse({}),
+      },
+      adminActor
+    );
+
+    const evilWpCli = await siteByIdRoute.PATCH(
+      makeReq(`/api/sites/${siteRes.site.id}`, {
+        method: "PATCH",
+        surface: "admin",
+        cookies: { [ADMIN_SESSION_COOKIE]: adminToken },
+        json: {
+          action: "wp_cli",
+          operation: "search_replace",
+          params: {
+            fromUrl: "--require=/tmp/evil.php",
+            toUrl: "https://wpcli-guard.example",
+          },
+        },
+      }),
+      { params: Promise.resolve({ id: siteRes.site.id }) }
+    );
+    assert.equal(evilWpCli.status, 400);
+
+    const extraKeyWpCli = await siteByIdRoute.PATCH(
+      makeReq(`/api/sites/${siteRes.site.id}`, {
+        method: "PATCH",
+        surface: "admin",
+        cookies: { [ADMIN_SESSION_COOKIE]: adminToken },
+        json: {
+          action: "wp_cli",
+          operation: "flush_cache",
+          params: { extra: "--require=/tmp/evil.php" },
+        },
+      }),
+      { params: Promise.resolve({ id: siteRes.site.id }) }
+    );
+    assert.equal(extraKeyWpCli.status, 400);
+
+    const dom = await addMailDomain("quota-api.example", adminActor);
+    for (const badQuota of ["NaN", "Infinity", "abc", 0, -5, 12.5]) {
+      const badQuotaRes = await mailRoute.POST(
+        makeReq("/api/mail", {
+          method: "POST",
+          surface: "admin",
+          cookies: { [ADMIN_SESSION_COOKIE]: adminToken },
+          json: {
+            action: "create_mailbox",
+            domainId: dom.id,
+            localPart: "box1",
+            displayName: "Box 1",
+            password: "MailPassword123!",
+            quotaMb: badQuota,
+          },
+        })
+      );
+      assert.equal(badQuotaRes.status, 400);
+    }
   });
 });

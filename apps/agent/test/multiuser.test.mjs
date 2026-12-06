@@ -571,3 +571,75 @@ test("importWordPressSiteData validates uploadsDir containment inside data/uploa
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("provisionMailboxAccount rejects traversal localParts and syncMailTlsSni resets Postfix when last mail cert is removed", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "wpcloud-mail-sec-"));
+  try {
+    const dryEngine = new AgentEngine({ wpcloudRoot: tmpRoot, dryRun: true });
+    await dryEngine.ensureDirectoryLayout();
+
+    for (const badLocal of ["..", ".", "a..b", "../escape", ".hidden", "trail."]) {
+      await assert.rejects(
+        () =>
+          dryEngine.provisionMailboxAccount({
+            domain: "client.org",
+            localPart: badLocal,
+            email: `${badLocal}@client.org`,
+            password: "MailPassword123!",
+            quotaMb: 512,
+          }),
+        /Invalid mailbox local part|SAFETY GUARD/i
+      );
+    }
+
+    // Ensure no traversal directories or auth files were created
+    await assert.rejects(() =>
+      fs.access(path.join(tmpRoot, "mail", "users.passwd"))
+    );
+    await assert.rejects(() =>
+      fs.access(path.join(tmpRoot, "mail", "vmailbox"))
+    );
+
+    // syncMailTlsSni with zero active domain certs resets Postfix cert/key/SNI map to panel fallback and reloads Postfix
+    const liveEngine = new AgentEngine({ wpcloudRoot: tmpRoot, dryRun: false });
+    await fs.mkdir(path.join(tmpRoot, "mail"), { recursive: true });
+    const sniMapPath = path.join(tmpRoot, "mail", "sni_map");
+    await fs.writeFile(sniMapPath, "mail.old.example key cert\n", "utf8");
+
+    const calls = [];
+    liveEngine.getMailDomainsWithCerts = async () => [];
+    liveEngine.runSafeCommand = async (action, binary, args, options) => {
+      calls.push({ action, binary, args, options });
+      return { exitCode: 0, stdout: "", stderr: "" };
+    };
+
+    await liveEngine.syncMailTlsSni(true);
+
+    assert.equal(await fs.readFile(sniMapPath, "utf8"), "");
+    const postconfCall = calls.find((c) => c.binary === "postconf");
+    assert.ok(postconfCall, "Expected postconf -e reset when certs.length === 0");
+    assert.ok(postconfCall.options?.allowFail);
+    assert.ok(
+      postconfCall.args.includes(
+        `smtpd_tls_cert_file=${path.join(tmpRoot, "ssl", "panel", "cert.pem")}`
+      )
+    );
+    assert.ok(
+      postconfCall.args.includes(
+        `smtpd_tls_key_file=${path.join(tmpRoot, "ssl", "panel", "key.pem")}`
+      )
+    );
+    assert.ok(postconfCall.args.includes("tls_server_sni_maps="));
+
+    const postfixReload = calls.find(
+      (c) =>
+        c.binary === "systemctl" &&
+        c.args[0] === "reload" &&
+        c.args[1] === "postfix"
+    );
+    assert.ok(postfixReload, "Expected systemctl reload postfix");
+    assert.ok(postfixReload.options?.allowFail);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

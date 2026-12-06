@@ -470,10 +470,13 @@ export function SiteDetailWorkspace({
     const query = `?server=127.0.0.1&username=${encodeURIComponent(
       site.dbUser
     )}&db=${encodeURIComponent(site.dbName)}`;
-    if (typeof window !== "undefined" && window.location.protocol !== "https:") {
-      if (vpsIpv4) {
-        return `http://${vpsIpv4}:${adminerPort}/${query}`;
-      }
+    if (
+      typeof window !== "undefined" &&
+      vpsIpv4 &&
+      (window.location.protocol !== "https:" ||
+        (window.location.port !== "" && window.location.port !== "443"))
+    ) {
+      return `http://${vpsIpv4}:${adminerPort}/${query}`;
     }
     return `/adminer/${query}`;
   }, [site, vpsIpv4, adminerPort]);

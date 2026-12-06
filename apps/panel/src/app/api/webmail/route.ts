@@ -34,7 +34,7 @@ function resolveBoundWebmailDomain(req: NextRequest): {
   const surfaceHeader = (req.headers.get("x-wpcloud-surface") || "")
     .trim()
     .toLowerCase();
-  if (surfaceHeader === "admin" || surfaceHeader === "portal") {
+  if (surfaceHeader && surfaceHeader !== "webmail") {
     return { boundDomain: null, surfaceForbidden: true };
   }
 
@@ -281,6 +281,23 @@ export async function POST(req: NextRequest) {
         );
       }
 
+      const engine = getAgentEngine();
+      const auth = await engine.verifyMailboxCredentials(
+        normalizedEmail,
+        password
+      );
+      if (
+        !auth.valid ||
+        auth.domain?.toLowerCase() !== boundDomain ||
+        !auth.localPart
+      ) {
+        recordFailure();
+        return NextResponse.json(
+          { error: "Invalid mailbox email or password." },
+          { status: 401 }
+        );
+      }
+
       const db = await getDb();
       const mailbox = db.mailServer.mailboxes.find(
         (m) =>
@@ -301,23 +318,6 @@ export async function POST(req: NextRequest) {
               "This mailbox is currently suspended. Please contact your administrator.",
           },
           { status: 403 }
-        );
-      }
-
-      const engine = getAgentEngine();
-      const auth = await engine.verifyMailboxCredentials(
-        normalizedEmail,
-        password
-      );
-      if (
-        !auth.valid ||
-        auth.domain?.toLowerCase() !== boundDomain ||
-        !auth.localPart
-      ) {
-        recordFailure();
-        return NextResponse.json(
-          { error: "Invalid mailbox email or password." },
-          { status: 401 }
         );
       }
 

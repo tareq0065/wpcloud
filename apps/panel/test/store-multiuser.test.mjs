@@ -1235,3 +1235,150 @@ test("domain limit counts standalone mail domains + sites symmetrically regardle
     assert.equal(sharedSite.site.ownerId, user.id);
   });
 });
+
+test("final-fix-wave guards: mailbox localPart traversal, quotaMb validation, wp_cli flag injection, and cross-domain collisions", async () => {
+  await withTempWpcloudRoot(async () => {
+    const db = await getDb();
+    db.settings.adminDomain = "admin.panel.example";
+    db.settings.portalDomain = "portal.panel.example";
+
+    const md = await addMailDomain("maildom.example", ADMIN_ACTOR);
+
+    // C3: Mailbox localPart path traversal / dot segments rejected with 400
+    for (const badLocal of ["..", ".", "a..b", "../escape", ".hidden", "trail."]) {
+      await assert.rejects(
+        () =>
+          createMailbox(
+            {
+              domainId: md.id,
+              localPart: badLocal,
+              displayName: "Bad",
+              password: "MailPassword123!",
+              quotaMb: 256,
+            },
+            ADMIN_ACTOR
+          ),
+        (err) => err.statusCode === 400
+      );
+    }
+
+    // I5: Non-finite / out-of-range quotaMb rejected with 400; undefined defaults to 5120
+    for (const badQuota of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, 49, 10_000_001, 128.5]) {
+      await assert.rejects(
+        () =>
+          createMailbox(
+            {
+              domainId: md.id,
+              localPart: "validbox",
+              displayName: "Valid",
+              password: "MailPassword123!",
+              quotaMb: badQuota,
+            },
+            ADMIN_ACTOR
+          ),
+        (err) => err.statusCode === 400
+      );
+    }
+
+    const defaultQuotaMb = await createMailbox(
+      {
+        domainId: md.id,
+        localPart: "defaultbox",
+        displayName: "Default",
+        password: "MailPassword123!",
+      },
+      ADMIN_ACTOR
+    );
+    assert.equal(defaultQuotaMb.quotaMb, 5120);
+
+    // I3: Cross-domain collisions between sites, mail./webmail. hostnames, panel subdomains, and external Nginx vhosts
+    const makeSiteInput = (domain) => ({
+      domain,
+      siteTitle: domain,
+      wpAdminUser: "wpadmin",
+      wpAdminEmail: `admin@${domain}`,
+      nginxOptions: NginxSiteOptionsSchema.parse({}),
+      phpOptions: PhpPoolOptionsSchema.parse({}),
+    });
+
+    // Site matching adminDomain / portalDomain / mail.<d> / webmail.<d> rejected
+    for (const collidingSite of [
+      "admin.panel.example",
+      "portal.panel.example",
+      "mail.maildom.example",
+      "webmail.maildom.example",
+    ]) {
+      await assert.rejects(
+        () => createNewWordPressSite(makeSiteInput(collidingSite), ADMIN_ACTOR),
+        (err) => err.statusCode === 409
+      );
+    }
+
+    // Create site at mail.futuremail.example and external-like check; adding mail domain futuremail.example must fail 409
+    const collisionSite = await createNewWordPressSite(
+      makeSiteInput("mail.futuremail.example"),
+      ADMIN_ACTOR
+    );
+    await assert.rejects(
+      () => addMailDomain("futuremail.example", ADMIN_ACTOR),
+      (err) => err.statusCode === 409
+    );
+    await assert.rejects(
+      () => addMailDomain("app.existing-nextjs.com", ADMIN_ACTOR),
+      (err) => err.statusCode === 409
+    );
+    await assert.rejects(
+      () => addMailDomain("admin.panel.example", ADMIN_ACTOR),
+      (err) => err.statusCode === 409
+    );
+
+    // I1: executeSiteWpCli rejects WP-CLI option injection (--require=/tmp/evil.php) & bad newPassword
+    await assert.rejects(
+      () =>
+        executeSiteWpCli(
+          collisionSite.site.id,
+          "search_replace",
+          {
+            fromUrl: "--require=/tmp/evil.php",
+            toUrl: "https://mail.futuremail.example",
+          },
+          ADMIN_ACTOR
+        ),
+      (err) => err.statusCode === 400
+    );
+    await assert.rejects(
+      () =>
+        executeSiteWpCli(
+          collisionSite.site.id,
+          "search_replace",
+          {
+            fromUrl: "http://mail.futuremail.example",
+            toUrl: "--exec=system('id')",
+          },
+          ADMIN_ACTOR
+        ),
+      (err) => err.statusCode === 400
+    );
+    await assert.rejects(
+      () =>
+        executeSiteWpCli(
+          collisionSite.site.id,
+          "reset_admin_password",
+          { newPassword: "short" },
+          ADMIN_ACTOR
+        ),
+      (err) => err.statusCode === 400
+    );
+
+    const okReplace = await executeSiteWpCli(
+      collisionSite.site.id,
+      "search_replace",
+      {
+        fromUrl: "http://mail.futuremail.example",
+        toUrl: "https://mail.futuremail.example",
+      },
+      ADMIN_ACTOR
+    );
+    assert.match(okReplace.output, /Replaced/);
+  });
+});

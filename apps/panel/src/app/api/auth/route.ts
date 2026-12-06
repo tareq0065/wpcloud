@@ -16,10 +16,9 @@ import {
 } from "@/lib/request-actor";
 import {
   evaluateCustomerLoginEligibility,
-  getDb,
   getUserByEmail,
   getUserById,
-  saveDb,
+  recordCustomerLastLogin,
   updateCustomerPassword,
 } from "@/lib/store";
 
@@ -138,12 +137,7 @@ export async function POST(req: NextRequest) {
 
     failedLoginAttempts.delete(clientKey);
 
-    const db = await getDb();
-    const stored = db.users.find((u) => u.id === eligibility.user.id);
-    if (stored) {
-      stored.lastLoginAt = new Date().toISOString();
-      await saveDb(db);
-    }
+    const stored = await recordCustomerLastLogin(eligibility.user.id);
 
     const token = createUserSessionToken({
       userId: eligibility.user.id,

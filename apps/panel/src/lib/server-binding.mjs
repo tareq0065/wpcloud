@@ -85,3 +85,32 @@ export function resolvePanelBinding({
     keyPath,
   };
 }
+
+/**
+ * Prevents header spoofing on the direct :7070 pre-SSL fallback listener in production.
+ * When Nginx is NOT in front (!behindNginx), inbound X-WPCloud-Surface and
+ * X-WPCloud-Webmail-Domain headers cannot be trusted from external clients.
+ * Loopback internal reconcile calls preserve their headerless path so /api/internal/reconcile works.
+ */
+export function applyFallbackSurfaceHeaders(req, { dev, behindNginx }) {
+  if (dev || behindNginx) return;
+
+  delete req.headers["x-wpcloud-webmail-domain"];
+
+  const pathname = String(req.url || "").split("?")[0];
+  const remoteAddr = String(req.socket?.remoteAddress || "");
+  const isLoopback =
+    remoteAddr === "127.0.0.1" ||
+    remoteAddr === "::1" ||
+    remoteAddr === "::ffff:127.0.0.1";
+  const isInternalReconcile =
+    isLoopback &&
+    pathname === "/api/internal/reconcile" &&
+    Boolean(req.headers["x-wpcloud-internal-secret"]);
+
+  if (isInternalReconcile) {
+    delete req.headers["x-wpcloud-surface"];
+  } else {
+    req.headers["x-wpcloud-surface"] = "admin";
+  }
+}
