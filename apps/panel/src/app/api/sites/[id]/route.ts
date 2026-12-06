@@ -1,14 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
-import { requireAdminSession, verifyPassword } from "@/lib/auth";
+import { z } from "zod";
 import {
+  CustomerNginxSiteOptionsSchema,
+  CustomerPhpPoolOptionsSchema,
   NginxSiteOptionsSchema,
   PhpPoolOptionsSchema,
   WpSmtpConfigSchema,
 } from "@wpcloud/shared";
+import { verifyPassword } from "@/lib/auth";
+import { errorJsonResponse, requireScopedActor } from "@/lib/request-actor";
 import {
+  canAccessOwner,
   checkSiteDnsAndProtectEmail,
   executeSiteWpCli,
   getDb,
+  getSiteForActor,
   getSiteGeneratedConfigs,
   issueSiteLetsEncryptSsl,
   toggleOrDeleteSite,
@@ -17,35 +23,57 @@ import {
   updateSiteSmtpConfig,
 } from "@/lib/store";
 
+const WpCliOperationSchema = z.enum([
+  "update_core",
+  "update_plugins",
+  "flush_cache",
+  "reset_admin_password",
+  "search_replace",
+  "maintenance_on",
+  "maintenance_off",
+]);
+
 export async function GET(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const authError = requireAdminSession(req);
-  if (authError) return authError;
+  const auth = await requireScopedActor(req);
+  if ("error" in auth) return auth.error;
 
   try {
     const { id } = await context.params;
     const db = await getDb();
-    const site = db.sites.find((s) => s.id === id);
-    if (!site) {
+    const rawSite = db.sites.find((s) => s.id === id);
+    if (!rawSite) {
       return NextResponse.json({ error: "Site not found" }, { status: 404 });
     }
-    const configs = await getSiteGeneratedConfigs(id);
-    const dnsReport = await checkSiteDnsAndProtectEmail(id);
+    if (!canAccessOwner(auth.actor, rawSite.ownerId)) {
+      return NextResponse.json(
+        { error: "Forbidden: you do not have access to this site." },
+        { status: 403 }
+      );
+    }
+
+    const configs = await getSiteGeneratedConfigs(id, auth.actor);
+    const dnsReport = await checkSiteDnsAndProtectEmail(id, auth.actor);
+    const site = await getSiteForActor(id, auth.actor);
+
     return NextResponse.json({
       site,
       ...configs,
       dnsReport,
       vpsIpv4: db.settings.vpsIpv4,
-      vpsIpv6: db.settings.vpsIpv6,
-      adminerPort: db.settings.adminerPort,
+      ...(auth.actor.role === "admin"
+        ? {
+            vpsIpv6: db.settings.vpsIpv6,
+            adminerPort: db.settings.adminerPort,
+          }
+        : {
+            portalDomain: db.settings.portalDomain,
+          }),
     });
   } catch (err: unknown) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to load site" },
-      { status: 400 }
-    );
+    return errorJsonResponse(err, "Failed to load site", 400);
   }
 }
 
@@ -53,78 +81,124 @@ export async function PATCH(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const authError = requireAdminSession(req);
-  if (authError) return authError;
+  const auth = await requireScopedActor(req);
+  if ("error" in auth) return auth.error;
 
   try {
     const { id } = await context.params;
-    const body = await req.json();
+    const body = (await req.json()) as Record<string, unknown>;
 
     if (body.action === "update_nginx") {
-      const options = NginxSiteOptionsSchema.parse(body.nginxOptions);
-      const res = await updateSiteNginxConfig(id, options);
+      const options =
+        auth.actor.role === "customer"
+          ? CustomerNginxSiteOptionsSchema.parse(body.nginxOptions)
+          : NginxSiteOptionsSchema.parse(body.nginxOptions);
+      const res = await updateSiteNginxConfig(id, options, auth.actor);
       return NextResponse.json({ ok: true, ...res });
     }
 
     if (body.action === "update_php") {
-      const options = PhpPoolOptionsSchema.parse(body.phpOptions);
-      const res = await updateSitePhpConfig(id, options);
+      const options =
+        auth.actor.role === "customer"
+          ? CustomerPhpPoolOptionsSchema.parse(body.phpOptions)
+          : PhpPoolOptionsSchema.parse(body.phpOptions);
+      const res = await updateSitePhpConfig(id, options, auth.actor);
       return NextResponse.json({ ok: true, ...res });
     }
 
     if (body.action === "check_dns") {
-      const dnsReport = await checkSiteDnsAndProtectEmail(id);
+      const dnsReport = await checkSiteDnsAndProtectEmail(id, auth.actor);
       return NextResponse.json({ ok: true, dnsReport });
     }
 
     if (body.action === "issue_ssl") {
-      const res = await issueSiteLetsEncryptSsl(id, Boolean(body.force));
+      const res = await issueSiteLetsEncryptSsl(
+        id,
+        Boolean(body.force),
+        auth.actor
+      );
       return NextResponse.json({ ok: true, ...res });
     }
 
     if (body.action === "update_smtp") {
       const smtpConfig = WpSmtpConfigSchema.parse(body.smtpConfig);
-      const res = await updateSiteSmtpConfig(id, smtpConfig);
+      const res = await updateSiteSmtpConfig(id, smtpConfig, auth.actor);
       return NextResponse.json({ ok: true, ...res });
     }
 
     if (body.action === "wp_cli") {
-      const res = await executeSiteWpCli(id, body.operation, body.params);
+      const operation = WpCliOperationSchema.parse(body.operation);
+      const params =
+        body.params && typeof body.params === "object"
+          ? (body.params as {
+              newPassword?: string;
+              fromUrl?: string;
+              toUrl?: string;
+            })
+          : undefined;
+      const res = await executeSiteWpCli(id, operation, params, auth.actor);
       return NextResponse.json({ ok: true, ...res });
     }
 
     if (body.action === "disable") {
-      const db = await getDb();
       if (String(body.confirmKeyword || "").trim() !== "DISABLE") {
         return NextResponse.json(
           { error: 'Type "DISABLE" exactly to confirm disabling this site.' },
           { status: 400 }
         );
       }
-      if (!verifyPassword(String(body.adminPassword || ""), db.settings.adminPasswordHash)) {
+
+      const db = await getDb();
+      const targetSite = db.sites.find((s) => s.id === id);
+      if (!targetSite) {
+        return NextResponse.json({ error: "Site not found" }, { status: 404 });
+      }
+      if (!canAccessOwner(auth.actor, targetSite.ownerId)) {
         return NextResponse.json(
-          { error: "Invalid admin password." },
+          { error: "Forbidden: you do not have access to this site." },
           { status: 403 }
         );
       }
-      await toggleOrDeleteSite(id, "disable");
-      const site = db.sites.find((s) => s.id === id);
-      return NextResponse.json({ ok: true, site });
+
+      const submittedPassword = String(
+        body.password || body.adminPassword || ""
+      );
+      if (auth.role === "admin") {
+        if (
+          !submittedPassword ||
+          !verifyPassword(submittedPassword, db.settings.adminPasswordHash)
+        ) {
+          return NextResponse.json(
+            { error: "Invalid admin password." },
+            { status: 403 }
+          );
+        }
+      } else {
+        if (
+          !submittedPassword ||
+          !verifyPassword(submittedPassword, auth.user.passwordHash)
+        ) {
+          return NextResponse.json(
+            { error: "Invalid account password." },
+            { status: 403 }
+          );
+        }
+      }
+
+      await toggleOrDeleteSite(id, "disable", auth.actor);
+      const updatedSite = await getSiteForActor(id, auth.actor);
+      return NextResponse.json({ ok: true, site: updatedSite });
     }
 
     if (body.action === "enable") {
-      await toggleOrDeleteSite(id, "enable");
-      const db = await getDb();
-      const site = db.sites.find((s) => s.id === id);
-      return NextResponse.json({ ok: true, site });
+      await toggleOrDeleteSite(id, "enable", auth.actor);
+      const updatedSite = await getSiteForActor(id, auth.actor);
+      return NextResponse.json({ ok: true, site: updatedSite });
     }
 
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });
   } catch (err: unknown) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Action failed" },
-      { status: 400 }
-    );
+    return errorJsonResponse(err, "Action failed", 400);
   }
 }
 
@@ -132,35 +206,62 @@ export async function DELETE(
   req: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
-  const authError = requireAdminSession(req);
-  if (authError) return authError;
+  const auth = await requireScopedActor(req);
+  if ("error" in auth) return auth.error;
 
   try {
     const { id } = await context.params;
     const body = (await req.json().catch(() => ({}))) as {
       confirmKeyword?: string;
+      password?: string;
       adminPassword?: string;
     };
-    const db = await getDb();
+
     if (String(body.confirmKeyword || "").trim() !== "DELETE") {
       return NextResponse.json(
         { error: 'Type "DELETE" exactly to confirm deleting this site.' },
         { status: 400 }
       );
     }
-    if (!verifyPassword(String(body.adminPassword || ""), db.settings.adminPasswordHash)) {
+
+    const db = await getDb();
+    const targetSite = db.sites.find((s) => s.id === id);
+    if (!targetSite) {
+      return NextResponse.json({ error: "Site not found" }, { status: 404 });
+    }
+    if (!canAccessOwner(auth.actor, targetSite.ownerId)) {
       return NextResponse.json(
-        { error: "Invalid admin password." },
+        { error: "Forbidden: you do not have access to this site." },
         { status: 403 }
       );
     }
-    const res = await toggleOrDeleteSite(id, "delete");
+
+    const submittedPassword = String(body.password || body.adminPassword || "");
+    if (auth.role === "admin") {
+      if (
+        !submittedPassword ||
+        !verifyPassword(submittedPassword, db.settings.adminPasswordHash)
+      ) {
+        return NextResponse.json(
+          { error: "Invalid admin password." },
+          { status: 403 }
+        );
+      }
+    } else {
+      if (
+        !submittedPassword ||
+        !verifyPassword(submittedPassword, auth.user.passwordHash)
+      ) {
+        return NextResponse.json(
+          { error: "Invalid account password." },
+          { status: 403 }
+        );
+      }
+    }
+
+    const res = await toggleOrDeleteSite(id, "delete", auth.actor);
     return NextResponse.json({ ok: true, ...res });
   } catch (err: unknown) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Delete failed" },
-      { status: 400 }
-    );
+    return errorJsonResponse(err, "Delete failed", 400);
   }
 }
-
