@@ -148,3 +148,4 @@ export async function DELETE(
     return errorJsonResponse(err, "Failed to delete customer account", 400);
   }
 }
+

@@ -94,3 +94,4 @@ export async function DELETE(req: NextRequest) {
     return errorJsonResponse(err, "Failed to clear pending uploads", 400);
   }
 }
+

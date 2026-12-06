@@ -38,3 +38,4 @@ export async function POST(req: NextRequest) {
     return errorJsonResponse(err, "Failed to create customer account", 400);
   }
 }
+

@@ -888,6 +888,9 @@ test("customer isolation, PHP/Nginx caps, upload isolation, password reset & mut
     const noMailReset = await requestCustomerPasswordReset(userA.email);
     assert.equal(noMailReset.sent, false);
     assert.equal(noMailReset.reason, "mail_not_configured");
+    const noMailUnknown = await requestCustomerPasswordReset("nobody@example.com");
+    assert.equal(noMailUnknown.sent, false);
+    assert.equal(noMailUnknown.reason, "mail_not_configured");
 
     const { rawToken } = await createUserResetLink(userA.id);
     const resetUser = await confirmCustomerPasswordReset(

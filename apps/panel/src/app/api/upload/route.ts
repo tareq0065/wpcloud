@@ -169,11 +169,22 @@ export async function POST(req: NextRequest) {
       const currentUsedBytes =
         dbNonUploadBytes + otherUploadsBytes + currentTargetBytes;
       const remainingBytes = Math.max(0, limitBytes - currentUsedBytes);
+      const remainingBeforeTargetBytes = Math.max(
+        0,
+        limitBytes - (dbNonUploadBytes + otherUploadsBytes)
+      );
 
-      const declaredTotalSize =
-        totalSizeRaw !== null && totalSizeRaw !== ""
-          ? Number(totalSizeRaw)
-          : NaN;
+      let declaredTotalSize = NaN;
+      if (totalSizeRaw !== null && totalSizeRaw !== "") {
+        declaredTotalSize = Number(totalSizeRaw);
+        if (!Number.isFinite(declaredTotalSize) || declaredTotalSize < 0) {
+          return NextResponse.json(
+            { error: "Invalid totalSize parameter." },
+            { status: 400 }
+          );
+        }
+      }
+
       const minProjectedUploadBytes =
         chunkIndex === 0 && totalChunks > 1
           ? (totalChunks - 1) * bytes.length + 1
@@ -183,7 +194,7 @@ export async function POST(req: NextRequest) {
       const exceedsProjected = minProjectedUploadBytes > remainingBytes;
       const exceedsDeclared =
         Number.isFinite(declaredTotalSize) &&
-        declaredTotalSize > remainingBytes;
+        declaredTotalSize > remainingBeforeTargetBytes;
 
       if (exceedsChunk || exceedsProjected || exceedsDeclared) {
         if (chunkIndex > 0) {

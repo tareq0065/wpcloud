@@ -92,3 +92,4 @@ export async function POST(req: NextRequest) {
     return errorJsonResponse(err, "Password reset request failed", 400);
   }
 }
+

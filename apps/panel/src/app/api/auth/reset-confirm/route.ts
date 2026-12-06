@@ -30,3 +30,4 @@ export async function POST(req: NextRequest) {
     return errorJsonResponse(err, "Failed to reset password", 400);
   }
 }
+

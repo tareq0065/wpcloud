@@ -1050,14 +1050,9 @@ export async function requestCustomerPasswordReset(email: string): Promise<{
 }> {
   const cleanEmail = email.trim().toLowerCase();
   const db = await getDb();
-  const user = db.users.find((u) => u.email.toLowerCase() === cleanEmail);
-  if (!user) {
-    return { sent: false, reason: "user_not_found" };
-  }
-  if (user.status === "suspended") {
-    return { sent: false, reason: "suspended" };
-  }
 
+  // Check outbound mail and sender readiness BEFORE user lookup so
+  // mail_not_configured never leaks account existence.
   const mailServer = await getLiveMailServerState();
   const isRelay =
     mailServer.deliveryMode === "relay" &&
@@ -1075,6 +1070,14 @@ export async function requestCustomerPasswordReset(email: string): Promise<{
   const fromEmail = isRelay ? systemFrom : systemFrom || letsencryptEmail;
   if (!fromEmail) {
     return { sent: false, reason: "mail_not_configured" };
+  }
+
+  const user = db.users.find((u) => u.email.toLowerCase() === cleanEmail);
+  if (!user) {
+    return { sent: false, reason: "user_not_found" };
+  }
+  if (user.status === "suspended") {
+    return { sent: false, reason: "suspended" };
   }
 
   const { rawToken, tokenHash } = generatePasswordResetToken();

@@ -159,6 +159,7 @@ const {
   getActorUploadDir,
   getDb,
   resetStoreForTests,
+  saveDb,
   updateUser,
 } = await import("../src/lib/store.ts");
 
@@ -800,19 +801,18 @@ test("customer auth, renewal expiry block, password reset, and account pending u
     );
     assert.equal(okChangeRes.status, 200);
 
-    // Reset-request returns generic message for unknown email & friendly contact-admin message when mail isn't configured
-    const unknownResetRes = await resetRequestRoute.POST(
+    // Reset-request returns 503 uniformly for both unknown and existing emails when mail isn't configured (no enumeration)
+    const unknownResetNoMail = await resetRequestRoute.POST(
       makeReq("/api/auth/reset-request", {
         method: "POST",
         surface: "portal",
         json: { email: "nobody@example.com" },
       })
     );
-    assert.equal(unknownResetRes.status, 200);
-    assert.equal(
-      (await unknownResetRes.json()).message,
-      "If an account exists for that email, a password reset link has been sent."
-    );
+    assert.equal(unknownResetNoMail.status, 503);
+    const unknownNoMailData = await unknownResetNoMail.json();
+    assert.equal(unknownNoMailData.mailConfigured, false);
+    assert.match(unknownNoMailData.error, /administrator/i);
 
     const noMailRes = await resetRequestRoute.POST(
       makeReq("/api/auth/reset-request", {
@@ -822,7 +822,43 @@ test("customer auth, renewal expiry block, password reset, and account pending u
       })
     );
     assert.equal(noMailRes.status, 503);
-    assert.match((await noMailRes.json()).error, /administrator/i);
+    const activeNoMailData = await noMailRes.json();
+    assert.equal(activeNoMailData.mailConfigured, false);
+    assert.equal(activeNoMailData.error, unknownNoMailData.error);
+
+    // When outbound mail & sender ARE configured, both unknown and existing emails return identical generic 200 response
+    const dbForMail = await getDb();
+    dbForMail.mailServer.deliveryMode = "relay";
+    dbForMail.mailServer.relayConfig.host = "127.0.0.1";
+    dbForMail.mailServer.relayConfig.port = 1;
+    dbForMail.settings.systemFromEmail = "noreply@example.com";
+    await saveDb(dbForMail);
+
+    const unknownWithMail = await resetRequestRoute.POST(
+      makeReq("/api/auth/reset-request", {
+        method: "POST",
+        surface: "portal",
+        json: { email: "nobody@example.com" },
+      })
+    );
+    assert.equal(unknownWithMail.status, 200);
+    assert.equal(
+      (await unknownWithMail.json()).message,
+      "If an account exists for that email, a password reset link has been sent."
+    );
+
+    const activeWithMail = await resetRequestRoute.POST(
+      makeReq("/api/auth/reset-request", {
+        method: "POST",
+        surface: "portal",
+        json: { email: active.email },
+      })
+    );
+    assert.equal(activeWithMail.status, 200);
+    assert.equal(
+      (await activeWithMail.json()).message,
+      "If an account exists for that email, a password reset link has been sent."
+    );
 
     // Admin generates one-time reset link -> customer confirms -> token cannot be reused
     const adminToken = createAdminSessionToken("admin");
@@ -1297,6 +1333,71 @@ test("scoped overview, sites, mail, and chunked upload quota/path-traversal guar
     );
     assert.equal(chunk1Res.status, 413);
     await assert.rejects(() => fs.access(path.join(aliceUploadDir, "split.zip")));
+
+    // Invalid negative totalSize is rejected with 400
+    const badTotalSize = new FormData();
+    badTotalSize.append("file", new Blob([Buffer.alloc(1000, 65)]), "bad-total.zip");
+    badTotalSize.append("fileName", "bad-total.zip");
+    badTotalSize.append("chunkIndex", "0");
+    badTotalSize.append("totalChunks", "1");
+    badTotalSize.append("totalSize", "-10");
+    const badTotalRes = await uploadRoute.POST(
+      makeReq("/api/upload", {
+        method: "POST",
+        surface: "portal",
+        cookies: { [USER_SESSION_COOKIE]: aliceToken },
+        formData: badTotalSize,
+      })
+    );
+    assert.equal(badTotalRes.status, 400);
+
+    // Multi-chunk upload passing totalSize = 800 KB (400 KB + 400 KB) within 1 MB free quota succeeds without double-counting chunk 0
+    const tsChunk0 = new FormData();
+    tsChunk0.append("file", new Blob([Buffer.alloc(400_000, 65)]), "total-ok.zip");
+    tsChunk0.append("fileName", "total-ok.zip");
+    tsChunk0.append("chunkIndex", "0");
+    tsChunk0.append("totalChunks", "2");
+    tsChunk0.append("totalSize", "800000");
+    const tsChunk0Res = await uploadRoute.POST(
+      makeReq("/api/upload", {
+        method: "POST",
+        surface: "portal",
+        cookies: { [USER_SESSION_COOKIE]: aliceToken },
+        formData: tsChunk0,
+      })
+    );
+    assert.equal(tsChunk0Res.status, 200);
+
+    const tsChunk1 = new FormData();
+    tsChunk1.append("file", new Blob([Buffer.alloc(400_000, 66)]), "total-ok.zip");
+    tsChunk1.append("fileName", "total-ok.zip");
+    tsChunk1.append("chunkIndex", "1");
+    tsChunk1.append("totalChunks", "2");
+    tsChunk1.append("totalSize", "800000");
+    const tsChunk1Res = await uploadRoute.POST(
+      makeReq("/api/upload", {
+        method: "POST",
+        surface: "portal",
+        cookies: { [USER_SESSION_COOKIE]: aliceToken },
+        formData: tsChunk1,
+      })
+    );
+    assert.equal(tsChunk1Res.status, 200);
+    assert.equal(
+      (await fs.stat(path.join(aliceUploadDir, "total-ok.zip"))).size,
+      800_000
+    );
+
+    // Clean up total-ok.zip before testing next upload within 1 MB quota
+    await fs.rm(path.join(aliceUploadDir, "total-ok.zip"), { force: true });
+    const afterCleanupAccount = await accountRoute.DELETE(
+      makeReq("/api/account", {
+        method: "DELETE",
+        surface: "portal",
+        cookies: { [USER_SESSION_COOKIE]: aliceToken },
+      })
+    );
+    assert.equal(afterCleanupAccount.status, 200);
 
     // Upload within quota succeeds and saves inside alice's isolated folder
     const smallZip = new FormData();
