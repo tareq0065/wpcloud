@@ -5,14 +5,23 @@ import {
   ImportSiteInputSchema,
   NginxSiteOptionsSchema,
   PhpPoolOptionsSchema,
+  CustomerNginxSiteOptionsSchema,
+  CustomerPhpPoolOptionsSchema,
+  CreateUserInputSchema,
+  UpdateUserInputSchema,
+  computeNextRenewalDate,
+  evaluateUserRenewal,
+  generateMaintenanceHtml,
   generateNginxMasterInclude,
   generateNginxSiteConfig,
+  generatePanelNginxConfig,
   generatePhpFpmPoolConfig,
   generateWpPreviewMuPlugin,
   generateWpSmtpMuPlugin,
   buildSiteDnsInstructions,
   buildMailDomainDnsInstructions,
   generateMailAcmeNginxConfig,
+  generateMailWebmailNginxConfig,
   generateAppleMailMobileConfig,
 } from "../dist/index.js";
 
@@ -101,38 +110,76 @@ test("generateWpSmtpMuPlugin creates valid WordPress phpmailer_init hook", () =>
   assert.match(php, /\$phpmailer->Host\s*=\s*'smtp\.titan\.email'/);
 });
 
-test("buildSiteDnsInstructions includes A, CNAME, and protected Titan MX/SPF records", () => {
-  const records = buildSiteDnsInstructions({
+test("buildSiteDnsInstructions returns mandatory-only A and optional CNAME www records", () => {
+  const withWww = buildSiteDnsInstructions({
     domain: "client.org",
-    vpsIpv4: "194.163.148.72",
+    vpsIpv4: "203.0.113.10",
+    vpsIpv6: "2001:db8::1",
     includeWww: true,
     canonicalHost: "apex",
     existingMx: ["10 mx1.titan.email", "20 mx2.titan.email"],
     existingSpf: "v=spf1 include:spf.titan.email ~all",
   });
 
-  assert.equal(records[0].type, "A");
-  assert.equal(records[0].value, "194.163.148.72");
-  assert.ok(records.some((r) => r.type === "MX" && r.status === "protected"));
-  assert.ok(records.some((r) => r.type === "TXT" && r.status === "protected"));
+  assert.equal(withWww.length, 2);
+  assert.deepEqual(
+    withWww.map((r) => ({ type: r.type, name: r.name, value: r.value })),
+    [
+      { type: "A", name: "@", value: "203.0.113.10" },
+      { type: "CNAME", name: "www", value: "client.org" },
+    ]
+  );
+  assert.equal(withWww.some((r) => r.type === "AAAA"), false);
+  assert.equal(withWww.some((r) => r.type === "MX"), false);
+  assert.equal(withWww.some((r) => r.type === "TXT"), false);
+
+  const apexOnly = buildSiteDnsInstructions({
+    domain: "client.org",
+    vpsIpv4: "203.0.113.10",
+    includeWww: false,
+    canonicalHost: "apex",
+  });
+  assert.equal(apexOnly.length, 1);
+  assert.equal(apexOnly[0].type, "A");
+  assert.equal(apexOnly[0].name, "@");
 });
 
-test("buildMailDomainDnsInstructions outputs MX, SPF, 2048-bit DKIM, DMARC, and Contabo PTR", () => {
+test("buildMailDomainDnsInstructions outputs mandatory 6 records including webmail A and no PTR", () => {
   const records = buildMailDomainDnsInstructions(
     {
       id: "md_1",
       domain: "client.org",
       mailHostname: "mail.client.org",
+      webmailHostname: "webmail.client.org",
       dkimSelector: "wpcloud2026",
       dkimPublicKey: "MIIBIjANBgkqhki",
       status: "active",
       createdAt: new Date().toISOString(),
     },
-    "194.163.148.72"
+    "203.0.113.10"
   );
 
-  assert.ok(records.some((r) => r.type === "MX" && r.value === "10 mail.client.org"));
-  assert.ok(records.some((r) => r.type === "PTR" && r.value === "mail.client.org"));
+  assert.equal(records.length, 6);
+  assert.deepEqual(
+    records.map((r) => ({ type: r.type, name: r.name, value: r.value })),
+    [
+      { type: "A", name: "mail", value: "203.0.113.10" },
+      { type: "A", name: "webmail", value: "203.0.113.10" },
+      { type: "MX", name: "@", value: "10 mail.client.org" },
+      { type: "TXT", name: "@", value: "v=spf1 ip4:203.0.113.10 mx ~all" },
+      {
+        type: "TXT",
+        name: "wpcloud2026._domainkey",
+        value: "v=DKIM1; k=rsa; p=MIIBIjANBgkqhki",
+      },
+      {
+        type: "TXT",
+        name: "_dmarc",
+        value: "v=DMARC1; p=quarantine; rua=mailto:postmaster@client.org",
+      },
+    ]
+  );
+  assert.equal(records.some((r) => r.type === "PTR"), false);
 });
 
 test("generateNginxSiteConfig includes dedicated instant IP preview port block", () => {
@@ -266,4 +313,213 @@ test("generateMailAcmeNginxConfig and generateAppleMailMobileConfig build valid 
   assert.match(plist, /<string>mail\.client\.org<\/string>/);
   assert.match(plist, /<integer>993<\/integer>/);
   assert.match(plist, /<integer>587<\/integer>/);
+});
+
+test("generateMaintenanceHtml and generateNginxSiteConfig maintenanceMode preserve ACME and HTTPS redirect without PHP or preview", () => {
+  const html = generateMaintenanceHtml();
+  assert.match(html, /<!DOCTYPE html>/i);
+  assert.match(html, /503|temporarily unavailable|maintenance/i);
+
+  const options = NginxSiteOptionsSchema.parse({
+    includeWww: true,
+    canonicalHost: "apex",
+    httpsRedirect: true,
+  });
+
+  const conf = generateNginxSiteConfig({
+    domain: "client.org",
+    wpcloudRoot: "/opt/wpcloud",
+    phpVersion: "8.3",
+    sslEnabled: true,
+    previewPort: 38081,
+    maintenanceMode: true,
+    options,
+  });
+
+  assert.match(conf, /error_page 503 \/__wpcloud_maintenance\.html;/);
+  assert.match(conf, /location = \/__wpcloud_maintenance\.html/);
+  assert.match(conf, /alias \/opt\/wpcloud\/nginx\/snippets\/maintenance\.html;/);
+  assert.match(conf, /return 503;/);
+  assert.match(conf, /location \^~ \/\.well-known\/acme-challenge\//);
+  assert.match(conf, /return 301 https:\/\/client\.org\$request_uri;/);
+  assert.doesNotMatch(conf, /fastcgi_pass/);
+  assert.doesNotMatch(conf, /38081/);
+
+  const customPathConf = generateNginxSiteConfig({
+    domain: "client.org",
+    wpcloudRoot: "/opt/wpcloud",
+    phpVersion: "8.3",
+    sslEnabled: false,
+    maintenanceMode: true,
+    maintenanceHtmlPath: "/custom/maint.html",
+    options,
+  });
+  assert.match(customPathConf, /alias \/custom\/maint\.html;/);
+  assert.doesNotMatch(customPathConf, /fastcgi_pass/);
+});
+
+test("generatePanelNginxConfig creates secure admin and portal reverse proxies and blocks plain-HTTP login when SSL disabled", () => {
+  const adminSsl = generatePanelNginxConfig({
+    domain: "admin.example.com",
+    surface: "admin",
+    panelPort: 7070,
+    wpcloudRoot: "/opt/wpcloud",
+    sslEnabled: true,
+  });
+  assert.match(adminSsl, /server_name admin\.example\.com;/);
+  assert.match(adminSsl, /ssl_certificate \/etc\/letsencrypt\/live\/admin\.example\.com\/fullchain\.pem;/);
+  assert.match(adminSsl, /proxy_pass http:\/\/127\.0\.0\.1:7070;/);
+  assert.match(adminSsl, /proxy_set_header X-WPCloud-Surface "admin";/);
+  assert.match(adminSsl, /proxy_set_header X-WPCloud-Webmail-Domain "";/);
+  assert.match(adminSsl, /location \^~ \/adminer\//);
+  assert.match(adminSsl, /fastcgi_pass unix:\/run\/php\/php8\.3-fpm\.sock;/);
+  assert.match(adminSsl, /return 301 https:\/\/admin\.example\.com\$request_uri;/);
+
+  const portalSsl = generatePanelNginxConfig({
+    domain: "portal.example.com",
+    surface: "portal",
+    panelPort: 7070,
+    sslEnabled: true,
+  });
+  assert.match(portalSsl, /server_name portal\.example\.com;/);
+  assert.match(portalSsl, /proxy_set_header X-WPCloud-Surface "portal";/);
+  assert.match(portalSsl, /proxy_set_header X-WPCloud-Webmail-Domain "";/);
+  assert.match(portalSsl, /location \^~ \/adminer\//);
+
+  const adminNoSsl = generatePanelNginxConfig({
+    domain: "admin.example.com",
+    surface: "admin",
+    panelPort: 7070,
+    sslEnabled: false,
+  });
+  assert.match(adminNoSsl, /location \^~ \/\.well-known\/acme-challenge\//);
+  assert.match(adminNoSsl, /return 404;/);
+  assert.doesNotMatch(adminNoSsl, /listen 443/);
+  assert.doesNotMatch(adminNoSsl, /proxy_pass/);
+});
+
+test("generateMailAcmeNginxConfig supports SAN hostnames and generateMailWebmailNginxConfig creates domain-locked HTTPS proxy", () => {
+  const acmeSan = generateMailAcmeNginxConfig(
+    ["mail.client.org", "webmail.client.org"],
+    "/opt/wpcloud/mail/acme-webroot"
+  );
+  assert.match(acmeSan, /server_name mail\.client\.org webmail\.client\.org;/);
+  assert.match(acmeSan, /location \^~ \/\.well-known\/acme-challenge\//);
+
+  const webmailConf = generateMailWebmailNginxConfig({
+    domain: "client.org",
+    mailHostname: "mail.client.org",
+    webmailHostname: "webmail.client.org",
+    panelPort: 7070,
+    acmeWebroot: "/opt/wpcloud/mail/acme-webroot",
+    wpcloudRoot: "/opt/wpcloud",
+  });
+  assert.match(webmailConf, /server_name webmail\.client\.org;/);
+  assert.match(webmailConf, /proxy_set_header X-WPCloud-Surface "webmail";/);
+  assert.match(webmailConf, /proxy_set_header X-WPCloud-Webmail-Domain "client\.org";/);
+  assert.match(webmailConf, /ssl_certificate \/etc\/letsencrypt\/live\/mail\.client\.org\/fullchain\.pem;/);
+  assert.match(webmailConf, /ssl_certificate_key \/etc\/letsencrypt\/live\/mail\.client\.org\/privkey\.pem;/);
+  assert.match(webmailConf, /return 301 https:\/\/webmail\.client\.org\$request_uri;/);
+});
+
+test("Customer schemas enforce safe PHP/Nginx bounds, strip extraDirectives, and validate user inputs", () => {
+  assert.throws(() => CustomerPhpPoolOptionsSchema.parse({ memoryLimitMb: 1024 }));
+  assert.throws(() => CustomerPhpPoolOptionsSchema.parse({ maxChildren: 20 }));
+  assert.throws(() => CustomerPhpPoolOptionsSchema.parse({ maxExecutionTime: 600 }));
+  assert.throws(() => CustomerPhpPoolOptionsSchema.parse({ uploadMaxFilesizeMb: 512 }));
+  const validPhp = CustomerPhpPoolOptionsSchema.parse({
+    phpVersion: "8.3",
+    memoryLimitMb: 512,
+    maxExecutionTime: 300,
+    uploadMaxFilesizeMb: 256,
+    maxChildren: 10,
+  });
+  assert.equal(validPhp.memoryLimitMb, 512);
+
+  assert.throws(() =>
+    CustomerNginxSiteOptionsSchema.parse({ clientMaxBodySizeMb: 512 })
+  );
+  const strippedNginx = CustomerNginxSiteOptionsSchema.parse({
+    clientMaxBodySizeMb: 256,
+    extraDirectives: "add_header X-Custom foo;",
+  });
+  assert.equal(strippedNginx.clientMaxBodySizeMb, 256);
+  assert.equal(strippedNginx.extraDirectives, "");
+
+  const user = CreateUserInputSchema.parse({
+    email: "  Alice@Example.COM ",
+    name: "Alice Host",
+    password: "StrongPassword123",
+    maxSites: 3,
+    storageLimitGb: 20,
+    renewalDate: "",
+  });
+  assert.equal(user.renewalDate, undefined);
+  assert.equal(user.email, "alice@example.com");
+  assert.equal(user.billingCycleYears, 1);
+  assert.equal(user.autoRenew, false);
+  assert.throws(() =>
+    CreateUserInputSchema.parse({
+      email: "bad-email",
+      name: "Bob",
+      password: "short",
+    })
+  );
+
+  const patch = UpdateUserInputSchema.parse({ maxSites: 5, autoRenew: true });
+  assert.equal(patch.maxSites, 5);
+  assert.equal(patch.autoRenew, true);
+});
+
+test("computeNextRenewalDate and evaluateUserRenewal handle leap years, autoRenew rollover, and expiry", () => {
+  assert.equal(
+    computeNextRenewalDate("2024-02-29T00:00:00.000Z", 1),
+    "2025-02-28T00:00:00.000Z"
+  );
+  assert.equal(
+    computeNextRenewalDate("2024-02-29T12:30:00.000Z", 4),
+    "2028-02-29T12:30:00.000Z"
+  );
+
+  const active = evaluateUserRenewal(
+    {
+      renewalDate: "2027-06-15T00:00:00.000Z",
+      billingCycleYears: 1,
+      autoRenew: false,
+    },
+    Date.parse("2026-12-06T00:00:00.000Z")
+  );
+  assert.deepEqual(active, {
+    expired: false,
+    rolledOver: false,
+    nextRenewalDate: "2027-06-15T00:00:00.000Z",
+  });
+
+  const expired = evaluateUserRenewal(
+    {
+      renewalDate: "2026-12-06T00:00:00.000Z",
+      billingCycleYears: 1,
+      autoRenew: false,
+    },
+    Date.parse("2026-12-06T00:00:00.000Z")
+  );
+  assert.deepEqual(expired, {
+    expired: true,
+    rolledOver: false,
+    nextRenewalDate: "2026-12-06T00:00:00.000Z",
+  });
+
+  const rolled = evaluateUserRenewal(
+    {
+      renewalDate: "2024-02-29T00:00:00.000Z",
+      billingCycleYears: 1,
+      autoRenew: true,
+    },
+    Date.parse("2026-12-06T00:00:00.000Z")
+  );
+  assert.deepEqual(rolled, {
+    expired: false,
+    rolledOver: true,
+    nextRenewalDate: "2027-02-28T00:00:00.000Z",
+  });
 });

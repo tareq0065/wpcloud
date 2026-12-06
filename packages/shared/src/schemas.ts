@@ -45,6 +45,25 @@ export const NginxSiteOptionsSchema = z.object({
 });
 export type NginxSiteOptions = z.infer<typeof NginxSiteOptionsSchema>;
 
+export const CustomerNginxSiteOptionsSchema = z.object({
+  includeWww: z.boolean().default(true),
+  canonicalHost: CanonicalHostSchema.default("apex"),
+  httpsRedirect: z.boolean().default(true),
+  clientMaxBodySizeMb: z.number().int().min(8).max(256).default(128),
+  blockXmlRpc: z.boolean().default(true),
+  staticCacheDays: z.number().int().min(0).max(365).default(30),
+  enableGzip: z.boolean().default(true),
+  enableHsts: z.boolean().default(false),
+  extraDirectives: z
+    .string()
+    .optional()
+    .default("")
+    .transform(() => ""),
+});
+export type CustomerNginxSiteOptions = z.infer<
+  typeof CustomerNginxSiteOptionsSchema
+>;
+
 export const PhpPoolOptionsSchema = z.object({
   phpVersion: PhpVersionSchema.default("8.3"),
   memoryLimitMb: z.number().int().min(64).max(4096).default(256),
@@ -53,6 +72,17 @@ export const PhpPoolOptionsSchema = z.object({
   maxChildren: z.number().int().min(2).max(100).default(10),
 });
 export type PhpPoolOptions = z.infer<typeof PhpPoolOptionsSchema>;
+
+export const CustomerPhpPoolOptionsSchema = z.object({
+  phpVersion: PhpVersionSchema.default("8.3"),
+  memoryLimitMb: z.number().int().min(64).max(512).default(256),
+  maxExecutionTime: z.number().int().min(30).max(300).default(300),
+  uploadMaxFilesizeMb: z.number().int().min(8).max(256).default(128),
+  maxChildren: z.number().int().min(2).max(10).default(10),
+});
+export type CustomerPhpPoolOptions = z.infer<
+  typeof CustomerPhpPoolOptionsSchema
+>;
 
 export const WpSmtpProviderSchema = z.enum([
   "panel_mailbox",
@@ -126,12 +156,89 @@ export const ImportSiteInputSchema = z.object({
 });
 export type ImportSiteInput = z.infer<typeof ImportSiteInputSchema>;
 
+export interface UserStorageBreakdown {
+  sitesMb: number;
+  databasesMb: number;
+  mailMb: number;
+  uploadsMb: number;
+}
+
+export interface UserRecord {
+  id: string;
+  email: string;
+  name: string;
+  passwordHash: string;
+  role: "customer";
+  status: "active" | "suspended";
+  maxSites: number;
+  storageLimitMb: number;
+  storageUsedMb: number;
+  storageBreakdown: UserStorageBreakdown;
+  storageExceeded: boolean;
+  storageLastCheckedAt?: string;
+  billingCycleYears: number;
+  renewalDate: string;
+  autoRenew: boolean;
+  resetTokenHash?: string;
+  resetTokenExpiresAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  lastLoginAt?: string;
+}
+
+const OptionalIsoDateSchema = z
+  .string()
+  .trim()
+  .transform((v) => (v === "" ? undefined : v))
+  .refine(
+    (v) => v === undefined || !Number.isNaN(Date.parse(v)),
+    "Enter a valid ISO renewal date"
+  )
+  .optional();
+
+export const CreateUserInputSchema = z.object({
+  email: z.string().trim().toLowerCase().email("Enter a valid customer email"),
+  name: z.string().trim().min(1, "Enter a customer name").max(120),
+  password: z
+    .string()
+    .min(8, "Password must be at least 8 characters")
+    .max(128),
+  status: z.enum(["active", "suspended"]).default("active"),
+  maxSites: z.number().int().min(1).max(1000).default(2),
+  storageLimitGb: z.number().positive().max(10240).default(20),
+  storageLimitMb: z.number().positive().max(10485760).optional(),
+  billingCycleYears: z.number().int().min(1).max(10).default(1),
+  renewalDate: OptionalIsoDateSchema,
+  autoRenew: z.boolean().default(false),
+});
+export type CreateUserInput = z.infer<typeof CreateUserInputSchema>;
+
+export const UpdateUserInputSchema = z.object({
+  email: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .email("Enter a valid customer email")
+    .optional(),
+  name: z.string().trim().min(1, "Enter a customer name").max(120).optional(),
+  status: z.enum(["active", "suspended"]).optional(),
+  maxSites: z.number().int().min(1).max(1000).optional(),
+  storageLimitGb: z.number().positive().max(10240).optional(),
+  storageLimitMb: z.number().positive().max(10485760).optional(),
+  billingCycleYears: z.number().int().min(1).max(10).optional(),
+  renewalDate: OptionalIsoDateSchema,
+  autoRenew: z.boolean().optional(),
+});
+export type UpdateUserInput = z.infer<typeof UpdateUserInputSchema>;
+
 export interface SiteRecord {
   id: string;
+  ownerId?: string;
   domain: string;
   aliases: string[];
   mode: "fresh" | "imported";
   status: "running" | "disabled" | "provisioning" | "error";
+  maintenanceReason?: "manual" | "storage_exceeded" | null;
   linuxUser: string;
   rootPath: string;
   logsPath: string;
@@ -207,6 +314,7 @@ export interface JobStep {
 
 export interface AgentJob {
   id: string;
+  ownerId?: string;
   type:
     | "site.create"
     | "site.import"
@@ -227,11 +335,14 @@ export interface AgentJob {
 
 export interface MailDomainRecord {
   id: string;
+  ownerId?: string;
   domain: string;
   mailHostname: string; // e.g., mail.example.com
+  webmailHostname?: string; // e.g., webmail.example.com
   dkimSelector: string;
   dkimPublicKey: string;
   sslEnabled?: boolean;
+  webmailSslEnabled?: boolean;
   sslIssuedAt?: string;
   status: "active" | "pending_dns";
   createdAt: string;
@@ -239,6 +350,7 @@ export interface MailDomainRecord {
 
 export interface MailboxRecord {
   id: string;
+  ownerId?: string;
   domainId: string;
   domain: string;
   localPart: string;
@@ -275,6 +387,7 @@ export interface MailServerState {
   mailboxes: MailboxRecord[];
   syncJobs: {
     id: string;
+    ownerId?: string;
     sourceHost: string;
     sourceEmail: string;
     targetEmail: string;
