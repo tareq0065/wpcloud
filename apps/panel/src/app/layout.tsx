@@ -2,9 +2,9 @@ import type { Metadata } from "next";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "WPCloud — Self-Hosted WordPress, Nginx & Mail Control Panel",
+  title: "WPCloud — Self-Hosted WordPress, Nginx & Mail Platform",
   description:
-    "Private Ubuntu 24.04 control panel for deploying, importing, and managing WordPress sites, automated Nginx configs, Let's Encrypt SSL, and Titan/Stalwart email.",
+    "Self-hosted Ubuntu 24.04 platform for deploying and importing WordPress sites, automated Nginx and PHP-FPM configuration, Let's Encrypt SSL, and domain-locked email.",
 };
 
 export default function RootLayout({
