@@ -427,3 +427,93 @@ test("issueMailHostnameSsl issues SAN cert for mail + webmail and writes domain-
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("configurePanelDomainsNginxAndSsl and issueMailHostnameSsl validate and reload Nginx after post-certbot rollback", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "wpcloud-rollback-test-"));
+  try {
+    // 1. Panel dual-domain post-certbot nginx -t failure must restore previous configs AND validate + reload Nginx
+    const panelEngine = new AgentEngine({ wpcloudRoot: tmpRoot, dryRun: true });
+    await panelEngine.ensureDirectoryLayout();
+
+    const adminConfPath = path.join(tmpRoot, "nginx", "sites", "01-wpcloud-admin.conf");
+    const portalConfPath = path.join(tmpRoot, "nginx", "sites", "02-wpcloud-portal.conf");
+    const prevAdmin = "# previous admin config\n";
+    const prevPortal = "# previous portal config\n";
+    await fs.writeFile(adminConfPath, prevAdmin, "utf8");
+    await fs.writeFile(portalConfPath, prevPortal, "utf8");
+
+    const panelCalls = [];
+    const origPanelRun = panelEngine.runSafeCommand.bind(panelEngine);
+    panelEngine.runSafeCommand = async (action, binary, args, options) => {
+      panelCalls.push({ action, binary, args });
+      if (action === "nginx.test_panel_ssl") {
+        return { exitCode: 1, stdout: "", stderr: "simulated ssl nginx -t failure" };
+      }
+      return origPanelRun(action, binary, args, options);
+    };
+
+    await assert.rejects(
+      () =>
+        panelEngine.configurePanelDomainsNginxAndSsl({
+          adminDomain: "admin.example.com",
+          portalDomain: "portal.example.com",
+          letsencryptEmail: "ops@example.com",
+          panelPort: 7070,
+          vpsIpv4: "203.0.113.10",
+        }),
+      /nginx -t failed/
+    );
+
+    assert.equal(await fs.readFile(adminConfPath, "utf8"), prevAdmin);
+    assert.equal(await fs.readFile(portalConfPath, "utf8"), prevPortal);
+
+    const failIdx = panelCalls.findIndex((c) => c.action === "nginx.test_panel_ssl");
+    assert.ok(failIdx !== -1);
+    const postFailPanelCalls = panelCalls.slice(failIdx + 1);
+    const panelTestIdx = postFailPanelCalls.findIndex(
+      (c) => c.binary === "nginx" && c.args.includes("-t")
+    );
+    const panelReloadIdx = postFailPanelCalls.findIndex(
+      (c) => c.binary === "systemctl" && c.args[0] === "reload" && c.args[1] === "nginx"
+    );
+    assert.ok(panelTestIdx !== -1, "Expected nginx -t after panel SSL rollback");
+    assert.ok(panelReloadIdx > panelTestIdx, "Expected systemctl reload nginx after nginx -t on panel SSL rollback");
+
+    // 2. Mail+webmail post-certbot nginx -t failure must restore previous mail conf AND validate + reload Nginx
+    const mailEngine = new AgentEngine({ wpcloudRoot: tmpRoot, dryRun: true });
+    const mailConfPath = path.join(tmpRoot, "nginx", "sites", "mail.client.org.conf");
+    const prevMail = "# previous mail config\n";
+    await fs.writeFile(mailConfPath, prevMail, "utf8");
+
+    const mailCalls = [];
+    const origMailRun = mailEngine.runSafeCommand.bind(mailEngine);
+    mailEngine.runSafeCommand = async (action, binary, args, options) => {
+      mailCalls.push({ action, binary, args });
+      if (action === "nginx.test_mail_webmail") {
+        return { exitCode: 1, stdout: "", stderr: "simulated webmail nginx -t failure" };
+      }
+      return origMailRun(action, binary, args, options);
+    };
+
+    await assert.rejects(
+      () => mailEngine.issueMailHostnameSsl("client.org", "203.0.113.10", 7070),
+      /nginx -t failed/
+    );
+
+    assert.equal(await fs.readFile(mailConfPath, "utf8"), prevMail);
+
+    const mailFailIdx = mailCalls.findIndex((c) => c.action === "nginx.test_mail_webmail");
+    assert.ok(mailFailIdx !== -1);
+    const postFailMailCalls = mailCalls.slice(mailFailIdx + 1);
+    const mailTestIdx = postFailMailCalls.findIndex(
+      (c) => c.binary === "nginx" && c.args.includes("-t")
+    );
+    const mailReloadIdx = postFailMailCalls.findIndex(
+      (c) => c.binary === "systemctl" && c.args[0] === "reload" && c.args[1] === "nginx"
+    );
+    assert.ok(mailTestIdx !== -1, "Expected nginx -t after mail SSL rollback");
+    assert.ok(mailReloadIdx > mailTestIdx, "Expected systemctl reload nginx after nginx -t on mail SSL rollback");
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

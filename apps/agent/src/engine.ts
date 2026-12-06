@@ -223,6 +223,17 @@ export class AgentEngine {
     }
   }
 
+  private async reloadNginxIfValid(actionPrefix: string): Promise<void> {
+    const testRes = await this.runSafeCommand(`${actionPrefix}_test`, "nginx", ["-t"], {
+      allowFail: true,
+    });
+    if (testRes.exitCode === 0) {
+      await this.runSafeCommand(`${actionPrefix}_reload`, "systemctl", ["reload", "nginx"], {
+        allowFail: true,
+      });
+    }
+  }
+
   private async ensureCertbotDeployHook(): Promise<void> {
     if (this.isDryRun || process.platform !== "linux") return;
     const hookDir = "/etc/letsencrypt/renewal-hooks/deploy";
@@ -2661,7 +2672,7 @@ InternalHosts file:${trustedHostsPath}
     const prevAdminConf = await readOptional(adminConfPath);
     const prevPortalConf = await readOptional(portalConfPath);
 
-    const rollbackPanelConfigs = async () => {
+    const rollbackPanelConfigs = async (reloadAfterRestore: boolean) => {
       if (prevAdminConf !== null) {
         await fs.writeFile(adminConfPath, prevAdminConf, "utf8");
       } else {
@@ -2671,6 +2682,9 @@ InternalHosts file:${trustedHostsPath}
         await fs.writeFile(portalConfPath, prevPortalConf, "utf8");
       } else {
         await fs.rm(portalConfPath, { force: true });
+      }
+      if (reloadAfterRestore) {
+        await this.reloadNginxIfValid("nginx.rollback_panel");
       }
     };
 
@@ -2704,7 +2718,7 @@ InternalHosts file:${trustedHostsPath}
       allowFail: true,
     });
     if (initialTest.exitCode !== 0) {
-      await rollbackPanelConfigs();
+      await rollbackPanelConfigs(false);
       throw new Error(
         `nginx -t failed for panel domains (rolled back automatically): ${initialTest.stderr}`
       );
@@ -2797,7 +2811,7 @@ InternalHosts file:${trustedHostsPath}
         allowFail: true,
       });
       if (finalTest.exitCode !== 0) {
-        await rollbackPanelConfigs();
+        await rollbackPanelConfigs(true);
         throw new Error(
           `nginx -t failed after updating panel SSL configs (rolled back automatically): ${finalTest.stderr}`
         );
@@ -2862,11 +2876,14 @@ InternalHosts file:${trustedHostsPath}
     } catch {
       prevConf = null;
     }
-    const rollbackMailNginx = async () => {
+    const rollbackMailNginx = async (reloadAfterRestore: boolean) => {
       if (prevConf !== null) {
         await fs.writeFile(nginxPath, prevConf, "utf8");
       } else {
         await fs.rm(nginxPath, { force: true });
+      }
+      if (reloadAfterRestore) {
+        await this.reloadNginxIfValid("nginx.rollback_mail");
       }
     };
 
@@ -2880,7 +2897,7 @@ InternalHosts file:${trustedHostsPath}
       allowFail: true,
     });
     if (testRes.exitCode !== 0) {
-      await rollbackMailNginx();
+      await rollbackMailNginx(false);
       throw new Error(`nginx -t failed for ${mailHostname}: ${testRes.stderr}`);
     }
 
@@ -2907,10 +2924,7 @@ InternalHosts file:${trustedHostsPath}
         `postmaster@${cleanDomain}`,
       ]);
     } catch (err) {
-      await rollbackMailNginx();
-      await this.runSafeCommand("nginx.reload_mail_rollback", "systemctl", ["reload", "nginx"], {
-        allowFail: true,
-      });
+      await rollbackMailNginx(true);
       throw err;
     }
 
@@ -2934,7 +2948,7 @@ InternalHosts file:${trustedHostsPath}
       { allowFail: true }
     );
     if (webmailTestRes.exitCode !== 0) {
-      await rollbackMailNginx();
+      await rollbackMailNginx(true);
       throw new Error(
         `nginx -t failed for HTTPS webmail proxy ${webmailHostname} (rolled back): ${webmailTestRes.stderr}`
       );
