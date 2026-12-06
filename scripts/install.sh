@@ -67,7 +67,9 @@ fi
 echo "  • Ports ${PANEL_PORT} (Panel) and ${ADMINER_PORT} (Adminer) are verified."
 
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
-  echo "  • UFW firewall is active. Allowing TCP ports ${PANEL_PORT} (Panel), ${ADMINER_PORT} (Adminer), 38080-38200 (Site Previews), and mail ports (25,465,587,993,995)..."
+  echo "  • UFW firewall is active. Allowing TCP ports 80, 443 (HTTP/HTTPS), ${PANEL_PORT} (Panel), ${ADMINER_PORT} (Adminer), 38080-38200 (Site Previews), and mail ports (25,465,587,993,995)..."
+  ufw allow 80/tcp comment "WPCloud HTTP / ACME" >/dev/null 2>&1 || true
+  ufw allow 443/tcp comment "WPCloud HTTPS" >/dev/null 2>&1 || true
   ufw allow "${PANEL_PORT}/tcp" comment "WPCloud Panel" >/dev/null 2>&1 || true
   ufw allow "${ADMINER_PORT}/tcp" comment "WPCloud Adminer" >/dev/null 2>&1 || true
   ufw allow 38080:38200/tcp comment "WPCloud Site Previews" >/dev/null 2>&1 || true
@@ -90,7 +92,9 @@ mkdir -p \
   "${WPCLOUD_ROOT}/php/8.2" \
   "${WPCLOUD_ROOT}/php/8.3" \
   "${WPCLOUD_ROOT}/adminer" \
+  "${WPCLOUD_ROOT}/logs" \
   "${WPCLOUD_ROOT}/ssl/panel" \
+  "${WPCLOUD_ROOT}/ssl/acme-webroot" \
   "${WPCLOUD_ROOT}/data/uploads" \
   "${WPCLOUD_ROOT}/backups" \
   "${WPCLOUD_ROOT}/config" \
@@ -276,6 +280,10 @@ else
   fi
 fi
 
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl enable --now certbot.timer >/dev/null 2>&1 || true
+fi
+
 if ! command -v wp >/dev/null 2>&1; then
   curl -fsSL https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar -o /usr/local/bin/wp
   chmod +x /usr/local/bin/wp
@@ -407,15 +415,49 @@ fi
 SESSION_SECRET="${WPCLOUD_SESSION_SECRET:-$(openssl rand -hex 32)}"
 INITIAL_PASSWORD="${WPCLOUD_INITIAL_ADMIN_PASSWORD:-$(openssl rand -base64 12)}"
 
-cat > "${WPCLOUD_ROOT}/config/config.json" <<EOF
-{
-  "wpcloudRoot": "${WPCLOUD_ROOT}",
-  "panelPort": ${PANEL_PORT},
-  "adminerPort": ${ADMINER_PORT},
-  "panelHttps": true,
-  "vpsIpv4": "${PUBLIC_IPV4}"
-}
-EOF
+WPCLOUD_ROOT="${WPCLOUD_ROOT}" \
+WPCLOUD_PANEL_PORT="${PANEL_PORT}" \
+WPCLOUD_ADMINER_PORT="${ADMINER_PORT}" \
+WPCLOUD_VPS_IPV4="${PUBLIC_IPV4}" \
+"${DETECTED_NODE}" --input-type=module -e '
+  import crypto from "node:crypto";
+  import fs from "node:fs";
+  import path from "node:path";
+
+  const wpcloudRoot = process.env.WPCLOUD_ROOT || "/opt/wpcloud";
+  const cfgPath = path.join(wpcloudRoot, "config", "config.json");
+  let existing = {};
+  try {
+    const raw = fs.readFileSync(cfgPath, "utf8");
+    if (raw.trim()) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    }
+  } catch {
+    existing = {};
+  }
+
+  const nextConfig = {
+    ...existing,
+    wpcloudRoot,
+    panelPort: Number(process.env.WPCLOUD_PANEL_PORT || 7070),
+    adminerPort: Number(process.env.WPCLOUD_ADMINER_PORT || 7071),
+    panelHttps: typeof existing.panelHttps === "boolean" ? existing.panelHttps : true,
+    vpsIpv4: process.env.WPCLOUD_VPS_IPV4 || existing.vpsIpv4 || "",
+  };
+
+  const tmpPath = path.join(
+    path.dirname(cfgPath),
+    `.config.json.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`
+  );
+  fs.writeFileSync(tmpPath, JSON.stringify(nextConfig, null, 2) + "\n", {
+    encoding: "utf8",
+    mode: 0o644,
+  });
+  fs.renameSync(tmpPath, cfgPath);
+'
 
 cat > "${WPCLOUD_ROOT}/config/secrets.env" <<EOF
 WPCLOUD_ROOT=${WPCLOUD_ROOT}
@@ -429,6 +471,13 @@ chmod 600 "${WPCLOUD_ROOT}/config/secrets.env"
 
 ln -sf "${WPCLOUD_ROOT}/app/scripts/wpcloud" /usr/local/bin/wpcloud
 chmod +x /usr/local/bin/wpcloud
+chmod +x "${WPCLOUD_ROOT}/app/scripts/configure-domains.sh"
+
+WPCLOUD_ROOT="${WPCLOUD_ROOT}" \
+WPCLOUD_NODE_BIN="${DETECTED_NODE}" \
+WPCLOUD_PANEL_PORT="${PANEL_PORT}" \
+WPCLOUD_VPS_IPV4="${PUBLIC_IPV4}" \
+  "${WPCLOUD_ROOT}/app/scripts/configure-domains.sh"
 
 # 7. Install systemd services using the system Node.js directly (never touches PM2)
 echo ""
@@ -474,8 +523,14 @@ RestartSec=3
 WantedBy=multi-user.target
 EOF
 
-chown -R root:root "${WPCLOUD_ROOT}"
-chmod -R 750 "${WPCLOUD_ROOT}/data"
+chown root:root "${WPCLOUD_ROOT}"
+for ROOT_OWNED_DIR in app config ssl nginx php adminer logs data backups; do
+  if [[ -d "${WPCLOUD_ROOT}/${ROOT_OWNED_DIR}" ]]; then
+    chown -R root:root "${WPCLOUD_ROOT}/${ROOT_OWNED_DIR}"
+  fi
+done
+chmod 750 "${WPCLOUD_ROOT}/data" "${WPCLOUD_ROOT}/data/uploads"
+chmod 600 "${WPCLOUD_ROOT}/data/panel-db.json" 2>/dev/null || true
 chmod 644 "${WPCLOUD_ROOT}/ssl/panel/cert.pem" 2>/dev/null || true
 chmod 600 "${WPCLOUD_ROOT}/ssl/panel/key.pem" 2>/dev/null || true
 systemctl daemon-reload
@@ -488,21 +543,54 @@ if [[ "${INVOKING_USER}" != "root" && -d "${INVOKING_HOME}/.npm" ]] && find "${I
   echo "       sudo chown -R ${INVOKING_USER}: \"${INVOKING_HOME}/.npm\""
 fi
 
+FINAL_ADMIN_DOMAIN=""
+FINAL_PORTAL_DOMAIN=""
+{
+  IFS= read -r FINAL_ADMIN_DOMAIN || true
+  IFS= read -r FINAL_PORTAL_DOMAIN || true
+} < <(WPCLOUD_ROOT="${WPCLOUD_ROOT}" "${DETECTED_NODE}" --input-type=module -e '
+  import fs from "node:fs";
+  import path from "node:path";
+  const root = process.env.WPCLOUD_ROOT || "/opt/wpcloud";
+  let cfg = {};
+  try {
+    cfg = JSON.parse(fs.readFileSync(path.join(root, "config", "config.json"), "utf8"));
+  } catch {}
+  console.log(String(cfg.adminDomain || "").trim().toLowerCase());
+  console.log(String(cfg.portalDomain || "").trim().toLowerCase());
+')
+
 echo ""
 echo "=================================================================="
 if [[ "${IS_EXISTING_INSTALL}" == "true" ]]; then
-  echo "  WPCloud Updated Successfully!"
-  echo "  Panel URL (HTTPS): https://${PUBLIC_IPV4}:${PANEL_PORT}"
-  echo "  Panel URL (HTTP):  http://${PUBLIC_IPV4}:${PANEL_PORT}"
-  echo "  Admin Credentials: Preserved existing password in ${WPCLOUD_ROOT}/config/secrets.env"
+  echo "  WPCloud Updated Successfully (Zero Site Downtime)!"
 else
   echo "  WPCloud Installed Successfully!"
-  echo "  Panel URL (HTTPS): https://${PUBLIC_IPV4}:${PANEL_PORT}"
-  echo "  Panel URL (HTTP):  http://${PUBLIC_IPV4}:${PANEL_PORT}"
-  echo "  Admin Username:    admin"
-  echo "  Admin Password:    ${INITIAL_PASSWORD}"
 fi
-echo "  Node.js Runtime:   ${DETECTED_NODE} ($("${DETECTED_NODE}" -v))"
-echo "  Root Directory:    ${WPCLOUD_ROOT}"
-echo "  Recovery CLI:      sudo wpcloud reset-password"
+if [[ -n "${FINAL_ADMIN_DOMAIN}" && -f "/etc/letsencrypt/live/${FINAL_ADMIN_DOMAIN}/fullchain.pem" ]]; then
+  echo "  Admin Panel (HTTPS):     https://${FINAL_ADMIN_DOMAIN}"
+else
+  echo "  Panel Fallback (HTTPS):  https://${PUBLIC_IPV4}:${PANEL_PORT}"
+  echo "  Panel Fallback (HTTP):   http://${PUBLIC_IPV4}:${PANEL_PORT}"
+  if [[ -n "${FINAL_ADMIN_DOMAIN}" ]]; then
+    echo "  Admin Domain (Pending):  https://${FINAL_ADMIN_DOMAIN} (run 'sudo wpcloud configure-domains' after DNS propagates)"
+  fi
+fi
+if [[ -n "${FINAL_PORTAL_DOMAIN}" && -f "/etc/letsencrypt/live/${FINAL_PORTAL_DOMAIN}/fullchain.pem" ]]; then
+  echo "  Customer Portal (HTTPS): https://${FINAL_PORTAL_DOMAIN}"
+elif [[ -n "${FINAL_PORTAL_DOMAIN}" ]]; then
+  echo "  Portal Domain (Pending): https://${FINAL_PORTAL_DOMAIN} (run 'sudo wpcloud configure-domains' after DNS propagates)"
+fi
+if [[ -z "${FINAL_ADMIN_DOMAIN}" && -z "${FINAL_PORTAL_DOMAIN}" ]]; then
+  echo "  Configure Domains:       sudo wpcloud configure-domains"
+fi
+if [[ "${IS_EXISTING_INSTALL}" == "true" ]]; then
+  echo "  Admin Credentials:       Preserved existing password"
+else
+  echo "  Admin Username:          admin"
+  echo "  Admin Password:          ${INITIAL_PASSWORD}"
+fi
+echo "  Node.js Runtime:         ${DETECTED_NODE} ($("${DETECTED_NODE}" -v))"
+echo "  Root Directory:          ${WPCLOUD_ROOT}"
+echo "  Recovery CLI:            sudo wpcloud reset-password"
 echo "=================================================================="

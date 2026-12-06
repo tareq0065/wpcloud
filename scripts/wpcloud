@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # wpcloud — System Administration CLI
-# Commands: status | doctor | restart | logs | reset-password | update | rebuild | update-node
+# Commands: status | doctor | restart | logs | reset-password | configure-domains | update | rebuild | update-node | setup-mail
 # ==============================================================================
 set -euo pipefail
 
@@ -32,12 +32,14 @@ resolve_node_bin() {
   fi
 
   local invoking_user="${SUDO_USER:-root}"
-  local invoking_home
-  invoking_home=$(getent passwd "${invoking_user}" | cut -d: -f6)
+  local invoking_home=""
+  if command -v getent >/dev/null 2>&1; then
+    invoking_home=$(getent passwd "${invoking_user}" 2>/dev/null | cut -d: -f6 || echo "")
+  fi
   local nvm_dir candidate ver
 
   for nvm_dir in "${invoking_home}/.nvm" "/root/.nvm"; do
-    if [[ -d "${nvm_dir}/versions/node" ]]; then
+    if [[ -n "${nvm_dir}" && -d "${nvm_dir}/versions/node" ]]; then
       while IFS= read -r candidate; do
         if [[ -x "${candidate}" ]]; then
           ver=$(node_major_version "${candidate}")
@@ -82,7 +84,7 @@ run_rebuild() {
     echo "[ERROR] Please run with sudo: sudo wpcloud rebuild"
     exit 1
   fi
-  local source_node node_dir npm_bin isolated_tmp
+  local source_node node_dir npm_bin
   source_node="$(resolve_node_bin || true)"
   if [[ -z "${source_node}" || ! -x "${source_node}" ]]; then
     echo "[ERROR] Could not locate manually installed Node.js v22+ binary."
@@ -99,24 +101,26 @@ run_rebuild() {
   fi
 
   export PATH="${node_dir}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${PATH}"
-  isolated_tmp=$(mktemp -d /tmp/wpcloud-rebuild-npm.XXXXXX)
-  trap 'rm -rf "${isolated_tmp:-}"' EXIT
+  WPCLOUD_REBUILD_TMP=$(mktemp -d /tmp/wpcloud-rebuild-npm.XXXXXX)
+  trap 'rm -rf "${WPCLOUD_REBUILD_TMP:-}"' EXIT
 
   cd "${WPCLOUD_ROOT}/app"
   echo "=== Rebuilding WPCloud with system Node (${source_node}) ==="
   if [[ ! -d "node_modules" || ! -x "node_modules/.bin/tsc" || ! -x "node_modules/.bin/next" ]] || \
      [[ -f "package-lock.json" && -f "node_modules/.package-lock.json" && "package-lock.json" -nt "node_modules/.package-lock.json" ]]; then
     if [[ -f "package-lock.json" ]]; then
-      HOME="${isolated_tmp}" npm_config_cache="${isolated_tmp}/npm-cache" npm_config_userconfig="${isolated_tmp}/npmrc" npm_config_update_notifier=false "${npm_bin}" ci --no-audit --no-fund
+      HOME="${WPCLOUD_REBUILD_TMP}" npm_config_cache="${WPCLOUD_REBUILD_TMP}/npm-cache" npm_config_userconfig="${WPCLOUD_REBUILD_TMP}/npmrc" npm_config_update_notifier=false "${npm_bin}" ci --no-audit --no-fund
     else
-      HOME="${isolated_tmp}" npm_config_cache="${isolated_tmp}/npm-cache" npm_config_userconfig="${isolated_tmp}/npmrc" npm_config_update_notifier=false "${npm_bin}" install --no-audit --no-fund
+      HOME="${WPCLOUD_REBUILD_TMP}" npm_config_cache="${WPCLOUD_REBUILD_TMP}/npm-cache" npm_config_userconfig="${WPCLOUD_REBUILD_TMP}/npmrc" npm_config_update_notifier=false "${npm_bin}" install --no-audit --no-fund
     fi
   fi
 
-  HOME="${isolated_tmp}" NEXT_TELEMETRY_DISABLED=1 ./node_modules/.bin/tsc -p packages/shared/tsconfig.json
-  HOME="${isolated_tmp}" NEXT_TELEMETRY_DISABLED=1 ./node_modules/.bin/tsc -p apps/agent/tsconfig.json
-  HOME="${isolated_tmp}" NEXT_TELEMETRY_DISABLED=1 ./node_modules/.bin/next build apps/panel --webpack
+  HOME="${WPCLOUD_REBUILD_TMP}" NEXT_TELEMETRY_DISABLED=1 ./node_modules/.bin/tsc -p packages/shared/tsconfig.json
+  HOME="${WPCLOUD_REBUILD_TMP}" NEXT_TELEMETRY_DISABLED=1 ./node_modules/.bin/tsc -p apps/agent/tsconfig.json
+  HOME="${WPCLOUD_REBUILD_TMP}" NEXT_TELEMETRY_DISABLED=1 ./node_modules/.bin/next build apps/panel --webpack
 
+  chmod +x "${WPCLOUD_ROOT}/app/scripts/wpcloud" "${WPCLOUD_ROOT}/app/scripts/configure-domains.sh" 2>/dev/null || true
+  ln -sf "${WPCLOUD_ROOT}/app/scripts/wpcloud" /usr/local/bin/wpcloud
   update_systemd_node_path "${source_node}"
   systemctl restart wpcloud-agent.service wpcloud-panel.service
   echo "WPCloud rebuilt and services restarted cleanly."
@@ -150,13 +154,110 @@ case "${CMD}" in
     fi
     ;;
   reset-password)
-    NEW_PASS=$(openssl rand -base64 12)
+    if [[ "${EUID}" -ne 0 && "${WPCLOUD_DRY_RUN:-0}" != "1" ]]; then
+      echo "[ERROR] Please run with sudo: sudo wpcloud reset-password"
+      exit 1
+    fi
+    SOURCE_NODE="$(resolve_node_bin || true)"
+    if [[ -z "${SOURCE_NODE}" || ! -x "${SOURCE_NODE}" ]]; then
+      echo "[ERROR] Could not locate a Node.js v22+ binary."
+      exit 1
+    fi
+    NEW_PASS=$(openssl rand -base64 15 | tr '/+' 'Ax' | tr -d '=' | head -c 16)
     echo "Resetting WPCloud admin password..."
-    export WPCLOUD_NEW_ADMIN_PASSWORD="${NEW_PASS}"
+    WPCLOUD_ROOT="${WPCLOUD_ROOT}" \
+    WPCLOUD_NEW_ADMIN_PASSWORD="${NEW_PASS}" \
+    "${SOURCE_NODE}" --input-type=module -e '
+      import crypto from "node:crypto";
+      import fs from "node:fs";
+      import path from "node:path";
+
+      const wpcloudRoot = process.env.WPCLOUD_ROOT || "/opt/wpcloud";
+      const newPass = process.env.WPCLOUD_NEW_ADMIN_PASSWORD || "";
+      if (!newPass) {
+        throw new Error("Generated admin password is empty.");
+      }
+
+      function writeFileAtomicSync(targetPath, content, mode) {
+        const resolved = path.resolve(targetPath);
+        const dir = path.dirname(resolved);
+        fs.mkdirSync(dir, { recursive: true });
+        const tmpPath = path.join(
+          dir,
+          `.${path.basename(resolved)}.tmp.${process.pid}.${crypto.randomBytes(6).toString("hex")}`
+        );
+        try {
+          fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode });
+          fs.renameSync(tmpPath, resolved);
+        } catch (err) {
+          try {
+            fs.rmSync(tmpPath, { force: true });
+          } catch {}
+          throw err;
+        }
+      }
+
+      const secretsPath = path.join(wpcloudRoot, "config", "secrets.env");
+      if (fs.existsSync(secretsPath)) {
+        const lines = fs.readFileSync(secretsPath, "utf8").split(/\r?\n/);
+        let replaced = false;
+        const nextLines = lines
+          .filter((line, idx) => !(idx === lines.length - 1 && line === ""))
+          .map((line) => {
+            if (line.startsWith("WPCLOUD_INITIAL_ADMIN_PASSWORD=")) {
+              replaced = true;
+              return `WPCLOUD_INITIAL_ADMIN_PASSWORD=${newPass}`;
+            }
+            return line;
+          });
+        if (!replaced) {
+          nextLines.push(`WPCLOUD_INITIAL_ADMIN_PASSWORD=${newPass}`);
+        }
+        writeFileAtomicSync(secretsPath, nextLines.join("\n") + "\n", 0o600);
+      }
+
+      const dbPath = path.join(wpcloudRoot, "data", "panel-db.json");
+      if (fs.existsSync(dbPath)) {
+        const rawDb = fs.readFileSync(dbPath, "utf8");
+        if (rawDb.trim()) {
+          const db = JSON.parse(rawDb);
+          if (!db || typeof db !== "object" || Array.isArray(db)) {
+            throw new Error(`Invalid panel-db.json structure at ${dbPath}`);
+          }
+          if (!db.settings || typeof db.settings !== "object" || Array.isArray(db.settings)) {
+            db.settings = {};
+          }
+          const salt = crypto.randomBytes(16).toString("hex");
+          const derived = crypto.scryptSync(newPass, salt, 64).toString("hex");
+          db.settings.adminPasswordHash = `${salt}:${derived}`;
+          writeFileAtomicSync(dbPath, JSON.stringify(db, null, 2), 0o600);
+        }
+      }
+    '
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl restart wpcloud-panel.service || true
+    fi
     echo "New Admin Password: ${NEW_PASS}"
-    echo "(Update applied in ${WPCLOUD_ROOT}/config/secrets.env — restarting panel)"
-    if [[ -f "${WPCLOUD_ROOT}/config/secrets.env" ]]; then
-      sed -i "s|^WPCLOUD_INITIAL_ADMIN_PASSWORD=.*|WPCLOUD_INITIAL_ADMIN_PASSWORD=${NEW_PASS}|" "${WPCLOUD_ROOT}/config/secrets.env"
+    echo "(Updated ${WPCLOUD_ROOT}/config/secrets.env and ${WPCLOUD_ROOT}/data/panel-db.json — panel restarted)"
+    ;;
+  configure-domains)
+    if [[ "${EUID}" -ne 0 && "${WPCLOUD_DRY_RUN:-0}" != "1" ]]; then
+      echo "[ERROR] Please run with sudo: sudo wpcloud configure-domains"
+      exit 1
+    fi
+    SOURCE_NODE="$(resolve_node_bin || true)"
+    if [[ -z "${SOURCE_NODE}" || ! -x "${SOURCE_NODE}" ]]; then
+      echo "[ERROR] Could not locate a Node.js v22+ binary."
+      exit 1
+    fi
+    CONFIGURE_SCRIPT="${WPCLOUD_ROOT}/app/scripts/configure-domains.sh"
+    if [[ ! -f "${CONFIGURE_SCRIPT}" ]]; then
+      echo "[ERROR] Domain configuration script not found at ${CONFIGURE_SCRIPT}."
+      exit 1
+    fi
+    chmod +x "${CONFIGURE_SCRIPT}"
+    WPCLOUD_ROOT="${WPCLOUD_ROOT}" WPCLOUD_NODE_BIN="${SOURCE_NODE}" "${CONFIGURE_SCRIPT}"
+    if command -v systemctl >/dev/null 2>&1; then
       systemctl restart wpcloud-panel.service || true
     fi
     ;;
@@ -186,6 +287,14 @@ case "${CMD}" in
     echo "=== Pulling latest WPCloud updates from git ==="
     git -C "${WPCLOUD_ROOT}/app" pull --ff-only
     run_rebuild
+    if [[ -f "${WPCLOUD_ROOT}/app/scripts/configure-domains.sh" ]]; then
+      chmod +x "${WPCLOUD_ROOT}/app/scripts/configure-domains.sh"
+      SOURCE_NODE="$(resolve_node_bin || true)"
+      WPCLOUD_ROOT="${WPCLOUD_ROOT}" WPCLOUD_NODE_BIN="${SOURCE_NODE}" "${WPCLOUD_ROOT}/app/scripts/configure-domains.sh"
+      if command -v systemctl >/dev/null 2>&1; then
+        systemctl restart wpcloud-panel.service || true
+      fi
+    fi
     ;;
   rebuild)
     run_rebuild
@@ -213,7 +322,7 @@ case "${CMD}" in
     WPCLOUD_ROOT="${WPCLOUD_ROOT}" "${SOURCE_NODE}" -e "import('${WPCLOUD_ROOT}/app/apps/agent/dist/engine.js').then(async ({ AgentEngine }) => { const e = new AgentEngine(); const s = await e.setupMailServerStack(); console.log('Mail stack status:', s); })"
     ;;
   *)
-    echo "Usage: sudo wpcloud {status|doctor|restart|logs|reset-password|update|rebuild|update-node [path-to-node]|setup-mail}"
+    echo "Usage: sudo wpcloud {status|doctor|restart|logs|reset-password|configure-domains|update|rebuild|update-node [path-to-node]|setup-mail}"
     exit 1
     ;;
 esac
