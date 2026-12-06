@@ -1048,3 +1048,187 @@ test("over-quota recovery via deleting a site or clearing pending uploads lifts 
     assert.doesNotMatch(s2RestoredAgain, /return 503;/);
   });
 });
+
+test("cross-tenant linuxUser/dbName/dbUser collision and takeover prevention across fresh and imported sites", async () => {
+  await withTempWpcloudRoot(async () => {
+    const userA = await createUser({
+      email: "tenant-a@example.com",
+      name: "Tenant A",
+      password: "Password123!",
+      maxSites: 3,
+      storageLimitGb: 5,
+    });
+    const userB = await createUser({
+      email: "tenant-b@example.com",
+      name: "Tenant B",
+      password: "Password123!",
+      maxSites: 3,
+      storageLimitGb: 5,
+    });
+    const actorA = makeCustomerActor(userA);
+    const actorB = makeCustomerActor(userB);
+
+    // Two domains sharing identical first 14 alphanumeric characters ("clientportal12")
+    const siteA = await createNewWordPressSite(
+      {
+        domain: "client-portal-123-a.example",
+        siteTitle: "Tenant A Portal",
+        wpAdminUser: "wpadmin",
+        wpAdminEmail: "admin@client-portal-123-a.example",
+        nginxOptions: NginxSiteOptionsSchema.parse({}),
+        phpOptions: PhpPoolOptionsSchema.parse({}),
+      },
+      actorA
+    );
+    const siteB = await createNewWordPressSite(
+      {
+        domain: "client-portal-123-b.example",
+        siteTitle: "Tenant B Portal",
+        wpAdminUser: "wpadmin",
+        wpAdminEmail: "admin@client-portal-123-b.example",
+        nginxOptions: NginxSiteOptionsSchema.parse({}),
+        phpOptions: PhpPoolOptionsSchema.parse({}),
+      },
+      actorB
+    );
+
+    assert.notEqual(siteA.site.linuxUser, siteB.site.linuxUser);
+    assert.notEqual(siteA.site.dbName, siteB.site.dbName);
+    assert.notEqual(siteA.site.dbUser, siteB.site.dbUser);
+    assert.ok(siteB.site.linuxUser.length <= 31);
+    assert.ok(siteB.site.dbUser.length <= 32);
+    assert.ok(siteB.site.dbName.length <= 64);
+
+    // Customer supplying Tenant A's dbName and dbUser on create/import must NOT reuse them
+    const dirB = getActorUploadDir(actorB);
+    await fs.mkdir(dirB, { recursive: true });
+    await fs.writeFile(path.join(dirB, "b-import.zip"), "zip");
+    await fs.writeFile(path.join(dirB, "b-import.sql"), "sql");
+
+    const attemptTakeoverCreate = await createNewWordPressSite(
+      {
+        domain: "bob-custom-db.example",
+        siteTitle: "Bob Custom DB",
+        wpAdminUser: "wpadmin",
+        wpAdminEmail: "admin@bob-custom-db.example",
+        dbName: siteA.site.dbName,
+        dbUser: siteA.site.dbUser,
+        nginxOptions: NginxSiteOptionsSchema.parse({}),
+        phpOptions: PhpPoolOptionsSchema.parse({}),
+      },
+      actorB
+    );
+    assert.notEqual(attemptTakeoverCreate.site.dbName, siteA.site.dbName);
+    assert.notEqual(attemptTakeoverCreate.site.dbUser, siteA.site.dbUser);
+
+    const attemptTakeoverImport = await importExistingWordPressSite(
+      {
+        domain: "bob-import-db.example",
+        oldDomain: "",
+        replaceDomain: false,
+        forceHttpsReplace: false,
+        tablePrefix: "wp_",
+        filesArchiveName: "b-import.zip",
+        sqlDumpName: "b-import.sql",
+        dbName: siteA.site.dbName,
+        dbUser: siteA.site.dbUser,
+        nginxOptions: NginxSiteOptionsSchema.parse({}),
+        phpOptions: PhpPoolOptionsSchema.parse({}),
+      },
+      actorB
+    );
+    assert.notEqual(attemptTakeoverImport.site.dbName, siteA.site.dbName);
+    assert.notEqual(attemptTakeoverImport.site.dbUser, siteA.site.dbUser);
+
+    // Admin supplying an already-used dbName / dbUser or reserved schema is rejected with 409
+    await assert.rejects(
+      () =>
+        createNewWordPressSite(
+          {
+            domain: "admin-dup-dbname.example",
+            siteTitle: "Admin Dup DB",
+            wpAdminUser: "wpadmin",
+            wpAdminEmail: "admin@admin-dup-dbname.example",
+            dbName: siteA.site.dbName,
+            nginxOptions: NginxSiteOptionsSchema.parse({}),
+            phpOptions: PhpPoolOptionsSchema.parse({}),
+          },
+          ADMIN_ACTOR
+        ),
+      (err) => err.statusCode === 409
+    );
+    await assert.rejects(
+      () =>
+        createNewWordPressSite(
+          {
+            domain: "admin-dup-dbuser.example",
+            siteTitle: "Admin Dup User",
+            wpAdminUser: "wpadmin",
+            wpAdminEmail: "admin@admin-dup-dbuser.example",
+            dbUser: siteA.site.dbUser,
+            nginxOptions: NginxSiteOptionsSchema.parse({}),
+            phpOptions: PhpPoolOptionsSchema.parse({}),
+          },
+          ADMIN_ACTOR
+        ),
+      (err) => err.statusCode === 409
+    );
+    await assert.rejects(
+      () =>
+        createNewWordPressSite(
+          {
+            domain: "admin-reserved-db.example",
+            siteTitle: "Admin Reserved DB",
+            wpAdminUser: "wpadmin",
+            wpAdminEmail: "admin@admin-reserved-db.example",
+            dbName: "mysql",
+            nginxOptions: NginxSiteOptionsSchema.parse({}),
+            phpOptions: PhpPoolOptionsSchema.parse({}),
+          },
+          ADMIN_ACTOR
+        ),
+      (err) => err.statusCode === 409
+    );
+  });
+});
+
+test("domain limit counts standalone mail domains + sites symmetrically regardless of creation order", async () => {
+  await withTempWpcloudRoot(async () => {
+    const user = await createUser({
+      email: "order-limit@example.com",
+      name: "Order Limit Customer",
+      password: "Password123!",
+      maxSites: 2,
+      storageLimitGb: 5,
+    });
+    const actor = makeCustomerActor(user);
+
+    const makeSiteInput = (domain) => ({
+      domain,
+      siteTitle: domain,
+      wpAdminUser: "wpadmin",
+      wpAdminEmail: `admin@${domain}`,
+      nginxOptions: NginxSiteOptionsSchema.parse({}),
+      phpOptions: PhpPoolOptionsSchema.parse({}),
+    });
+
+    // Add 1 standalone mail domain first -> occupies 1 of 2 domain slots
+    await addMailDomain("mail-first.example", actor);
+
+    // Add 1 site on a different domain -> occupies 2 of 2 domain slots
+    await createNewWordPressSite(makeSiteInput("second-domain.example"), actor);
+
+    // Attempting a 3rd distinct domain via site creation must fail
+    await assert.rejects(
+      () => createNewWordPressSite(makeSiteInput("third-domain.example"), actor),
+      (err) => err.statusCode === 403 && /limit/i.test(err.message)
+    );
+
+    // Creating a WordPress site on the already-owned mail-first.example domain is allowed (still 2 unique domains)
+    const sharedSite = await createNewWordPressSite(
+      makeSiteInput("mail-first.example"),
+      actor
+    );
+    assert.equal(sharedSite.site.ownerId, user.id);
+  });
+});

@@ -1552,6 +1552,168 @@ function validateSiteOptionsForActor(
   return { nginxOptions, phpOptions };
 }
 
+const RESERVED_DB_NAMES = new Set([
+  "mysql",
+  "information_schema",
+  "performance_schema",
+  "sys",
+  "root",
+]);
+
+const RESERVED_DB_USERS = new Set([
+  "mysql",
+  "information_schema",
+  "performance_schema",
+  "sys",
+  "root",
+  "mariadb.sys",
+  "debian-sys-maint",
+]);
+
+function getOwnedDomainsSet(db: PanelDatabase, ownerId: string): Set<string> {
+  return new Set<string>([
+    ...db.sites
+      .filter((s) => (s.ownerId || "admin") === ownerId)
+      .map((s) => s.domain.toLowerCase()),
+    ...db.mailServer.domains
+      .filter((d) => (d.ownerId || "admin") === ownerId)
+      .map((d) => d.domain.toLowerCase()),
+  ]);
+}
+
+function allocateUniqueIdentifier(params: {
+  prefix: string;
+  baseSlug: string;
+  maxTotalLen: number;
+  domainSeed: string;
+  usedLower: Set<string>;
+  reservedLower: Set<string>;
+}): string {
+  const {
+    prefix,
+    baseSlug,
+    maxTotalLen,
+    domainSeed,
+    usedLower,
+    reservedLower,
+  } = params;
+  const cleanBody =
+    baseSlug.toLowerCase().replace(/[^a-z0-9]/g, "") || "site";
+  const maxBody = Math.max(1, maxTotalLen - prefix.length);
+  const primary = `${prefix}${cleanBody.slice(0, maxBody)}`;
+  if (!usedLower.has(primary) && !reservedLower.has(primary)) {
+    return primary;
+  }
+
+  const hash6 = crypto
+    .createHash("sha256")
+    .update(domainSeed)
+    .digest("hex")
+    .slice(0, 6);
+  const hashedBodyMax = Math.max(1, maxBody - 7);
+  const hashedCandidate = `${prefix}${cleanBody.slice(0, hashedBodyMax)}_${hash6}`;
+  if (!usedLower.has(hashedCandidate) && !reservedLower.has(hashedCandidate)) {
+    return hashedCandidate;
+  }
+
+  for (let idx = 2; idx < 1000; idx++) {
+    const suffix = `_${hash6.slice(0, 4)}${idx}`;
+    const trimLen = Math.max(1, maxBody - suffix.length);
+    const candidate = `${prefix}${cleanBody.slice(0, trimLen)}${suffix}`;
+    if (!usedLower.has(candidate) && !reservedLower.has(candidate)) {
+      return candidate;
+    }
+  }
+
+  throw createHttpError("Unable to allocate unique site identifier.", 500);
+}
+
+function allocateSiteCredentials(params: {
+  db: PanelDatabase;
+  domain: string;
+  fallbackSlug: string;
+  actor: Actor;
+  customDbName?: string;
+  customDbUser?: string;
+  customDbPassword?: string;
+}): {
+  linuxUser: string;
+  dbName: string;
+  dbUser: string;
+  dbPassword: string;
+} {
+  const { db, domain, fallbackSlug, actor } = params;
+  const baseSlug =
+    domain.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 14) ||
+    fallbackSlug;
+
+  const usedLinuxUsers = new Set(
+    db.sites.map((s) => s.linuxUser.toLowerCase())
+  );
+  const usedDbNames = new Set(db.sites.map((s) => s.dbName.toLowerCase()));
+  const usedDbUsers = new Set(db.sites.map((s) => s.dbUser.toLowerCase()));
+
+  const linuxUser = allocateUniqueIdentifier({
+    prefix: "wp_",
+    baseSlug,
+    maxTotalLen: 31,
+    domainSeed: domain,
+    usedLower: usedLinuxUsers,
+    reservedLower: new Set(["root"]),
+  });
+
+  let dbName: string;
+  if (actor.role === "admin" && params.customDbName?.trim()) {
+    const candidate = params.customDbName.trim();
+    const lower = candidate.toLowerCase();
+    if (usedDbNames.has(lower) || RESERVED_DB_NAMES.has(lower)) {
+      throw createHttpError(
+        `Database name '${candidate}' is already in use or reserved.`,
+        409
+      );
+    }
+    dbName = candidate;
+  } else {
+    dbName = allocateUniqueIdentifier({
+      prefix: "wp_",
+      baseSlug,
+      maxTotalLen: 64,
+      domainSeed: domain,
+      usedLower: usedDbNames,
+      reservedLower: RESERVED_DB_NAMES,
+    });
+  }
+
+  let dbUser: string;
+  if (actor.role === "admin" && params.customDbUser?.trim()) {
+    const candidate = params.customDbUser.trim();
+    const lower = candidate.toLowerCase();
+    if (usedDbUsers.has(lower) || RESERVED_DB_USERS.has(lower)) {
+      throw createHttpError(
+        `Database user '${candidate}' is already in use or reserved.`,
+        409
+      );
+    }
+    dbUser = candidate;
+  } else {
+    dbUser = allocateUniqueIdentifier({
+      prefix: "u_",
+      baseSlug,
+      maxTotalLen: 32,
+      domainSeed: domain,
+      usedLower: usedDbUsers,
+      reservedLower: RESERVED_DB_USERS,
+    });
+  }
+
+  const dbPassword =
+    actor.role === "admin" && params.customDbPassword?.trim()
+      ? params.customDbPassword.trim()
+      : `db_${crypto.randomBytes(9).toString("hex")}`;
+
+  return { linuxUser, dbName, dbUser, dbPassword };
+}
+
 async function assertProvisioningQuotaAndDomainAvailable(params: {
   db: PanelDatabase;
   engine: AgentEngine;
@@ -1568,12 +1730,10 @@ async function assertProvisioningQuotaAndDomainAvailable(params: {
     }
     if (actor.role === "customer") {
       await assertCustomerActiveUnlocked(db, actor);
-      const ownedSites = db.sites.filter(
-        (s) => (s.ownerId || "admin") === ownerId
-      ).length;
-      if (ownedSites >= owner.maxSites) {
+      const ownedDomains = getOwnedDomainsSet(db, ownerId);
+      if (!ownedDomains.has(domain) && ownedDomains.size >= owner.maxSites) {
         throw createHttpError(
-          `Site limit reached (${ownedSites}/${owner.maxSites} sites used). Upgrade your plan or delete an existing site.`,
+          `Domain/site limit reached (${ownedDomains.size}/${owner.maxSites} domains used). Upgrade your plan or delete an existing site or mail domain.`,
           403
         );
       }
@@ -1649,8 +1809,15 @@ export async function createNewWordPressSite(
       domain: cleanDomain,
     });
 
-    const slug =
-      cleanDomain.replace(/[^a-z0-9]/gi, "").slice(0, 14) || "wpsite";
+    const { linuxUser, dbName, dbUser, dbPassword } = allocateSiteCredentials({
+      db,
+      domain: cleanDomain,
+      fallbackSlug: "wpsite",
+      actor,
+      customDbName: input.dbName,
+      customDbUser: input.dbUser,
+      customDbPassword: input.dbPassword,
+    });
     const now = new Date().toISOString();
     const previewPort = getNextFreePreviewPort(db.sites);
     const generatedAdminPass =
@@ -1670,7 +1837,7 @@ export async function createNewWordPressSite(
       mode: "fresh",
       status: "running",
       maintenanceReason: null,
-      linuxUser: `wp_${slug}`,
+      linuxUser,
       rootPath: `/opt/wpcloud/sites/${cleanDomain}/public`,
       logsPath: `/opt/wpcloud/sites/${cleanDomain}/logs`,
       nginxConfigPath: `/opt/wpcloud/nginx/sites/${cleanDomain}.conf`,
@@ -1679,10 +1846,9 @@ export async function createNewWordPressSite(
       phpOptions: syncedPhpOptions,
       nginxOptions,
       previewPort,
-      dbName: input.dbName || `wp_${slug}`,
-      dbUser: input.dbUser || `u_${slug}`,
-      dbPassword:
-        input.dbPassword || `db_${crypto.randomBytes(9).toString("hex")}`,
+      dbName,
+      dbUser,
+      dbPassword,
       tablePrefix: "wp_",
       wpVersion: "6.7.2",
       wpAdminUser: input.wpAdminUser,
@@ -1809,8 +1975,15 @@ export async function importExistingWordPressSite(
       );
     }
 
-    const slug =
-      cleanDomain.replace(/[^a-z0-9]/gi, "").slice(0, 14) || "wpimp";
+    const { linuxUser, dbName, dbUser, dbPassword } = allocateSiteCredentials({
+      db,
+      domain: cleanDomain,
+      fallbackSlug: "wpimp",
+      actor,
+      customDbName: input.dbName,
+      customDbUser: input.dbUser,
+      customDbPassword: input.dbPassword,
+    });
     const now = new Date().toISOString();
     const previewPort = getNextFreePreviewPort(db.sites);
     const syncedPhpOptions: PhpPoolOptions = {
@@ -1826,7 +1999,7 @@ export async function importExistingWordPressSite(
       mode: "imported",
       status: "running",
       maintenanceReason: null,
-      linuxUser: `wp_${slug}`,
+      linuxUser,
       rootPath: `/opt/wpcloud/sites/${cleanDomain}/public`,
       logsPath: `/opt/wpcloud/sites/${cleanDomain}/logs`,
       nginxConfigPath: `/opt/wpcloud/nginx/sites/${cleanDomain}.conf`,
@@ -1835,10 +2008,9 @@ export async function importExistingWordPressSite(
       phpOptions: syncedPhpOptions,
       nginxOptions,
       previewPort,
-      dbName: input.dbName || `wp_${slug}`,
-      dbUser: input.dbUser || `u_${slug}`,
-      dbPassword:
-        input.dbPassword || `db_${crypto.randomBytes(9).toString("hex")}`,
+      dbName,
+      dbUser,
+      dbPassword,
       tablePrefix: input.tablePrefix || "wp_",
       wpVersion: "6.7.2",
       wpAdminUser: "imported_admin",
@@ -2722,14 +2894,7 @@ export async function addMailDomain(
           );
         }
 
-        const ownedDomains = new Set<string>([
-          ...db.sites
-            .filter((s) => (s.ownerId || "admin") === ownerId)
-            .map((s) => s.domain),
-          ...db.mailServer.domains
-            .filter((d) => (d.ownerId || "admin") === ownerId)
-            .map((d) => d.domain),
-        ]);
+        const ownedDomains = getOwnedDomainsSet(db, ownerId);
         if (!ownedDomains.has(clean) && ownedDomains.size >= owner.maxSites) {
           throw createHttpError(
             `Domain limit reached (${ownedDomains.size}/${owner.maxSites} domains used).`,
