@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   Cloud,
   Eye,
@@ -13,11 +14,15 @@ import {
 } from "lucide-react";
 
 interface LoginViewProps {
-  totpEnabled: boolean;
-  onSuccess: () => void;
+  totpEnabled?: boolean;
+  onSuccess?: () => void;
 }
 
-export function LoginView({ totpEnabled, onSuccess }: LoginViewProps) {
+export function LoginView({
+  totpEnabled = false,
+  onSuccess,
+}: LoginViewProps) {
+  const router = useRouter();
   const [username, setUsername] = useState("admin");
   const [password, setPassword] = useState("");
   const [totpCode, setTotpCode] = useState("");
@@ -31,7 +36,7 @@ export function LoginView({ totpEnabled, onSuccess }: LoginViewProps) {
     setLoading(true);
     setError("");
     try {
-      const res = await fetch("/api/auth", {
+      const res = await fetch("/api/admin/auth", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ username, password, totpCode }),
@@ -41,7 +46,12 @@ export function LoginView({ totpEnabled, onSuccess }: LoginViewProps) {
         if (data.requireTotp) setRequireTotp(true);
         throw new Error(data.error || "Sign in failed");
       }
-      onSuccess();
+      if (onSuccess) {
+        onSuccess();
+      } else {
+        router.replace("/admin");
+        router.refresh();
+      }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Sign in failed");
     } finally {
@@ -50,31 +60,31 @@ export function LoginView({ totpEnabled, onSuccess }: LoginViewProps) {
   }
 
   return (
-    <div className="flex min-h-screen flex-col justify-center bg-[#FAFAFB] px-4 py-12 sm:px-6 lg:px-8">
+    <main className="flex min-h-screen flex-col justify-center bg-[#FAFAFB] px-4 py-12 sm:px-6 lg:px-8">
       <div className="mx-auto w-full max-w-md">
         <div className="flex items-center justify-center gap-3">
           <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white shadow-md shadow-indigo-500/20">
-            <Cloud className="h-6 w-6" />
+            <Cloud className="h-6 w-6" aria-hidden="true" />
           </div>
           <div>
             <span className="text-xl font-bold tracking-tight text-slate-900">
               WPCloud
             </span>
-            <span className="ml-2 rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-700 ring-1 ring-indigo-600/15">
-              Ubuntu 24.04 VPS
+            <span className="ml-2 rounded-full bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-700 ring-1 ring-indigo-600/15">
+              Admin Console
             </span>
           </div>
         </div>
 
         <h1 className="mt-6 text-center text-2xl font-semibold tracking-tight text-slate-900">
-          Sign in to your WordPress Panel
+          Sign in to WPCloud Admin
         </h1>
         <p className="mt-1.5 text-center text-sm text-slate-500">
-          Everything isolated inside{" "}
+          Manage your server, customer hosting plans, and isolated{" "}
           <code className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-700">
             /opt/wpcloud
           </code>{" "}
-          — existing Nginx &amp; PM2 apps untouched
+          WordPress sites.
         </p>
 
         <div className="mt-7 rounded-2xl border border-slate-200/80 bg-white p-7 shadow-sm">
@@ -87,17 +97,16 @@ export function LoginView({ totpEnabled, onSuccess }: LoginViewProps) {
             </div>
           )}
 
-          {/* Follows autofill-sign-in-form: semantic <form>, <label for>, autocomplete="username" & "current-password", spellcheck="false", Show password toggle */}
           <form onSubmit={handleSubmit} className="space-y-4">
             <div>
               <label
-                htmlFor="wpcloud-username"
+                htmlFor="wpcloud-admin-username"
                 className="block text-xs font-semibold uppercase tracking-wider text-slate-600"
               >
                 Admin Username
               </label>
               <input
-                id="wpcloud-username"
+                id="wpcloud-admin-username"
                 name="username"
                 type="text"
                 autoComplete="username"
@@ -107,68 +116,72 @@ export function LoginView({ totpEnabled, onSuccess }: LoginViewProps) {
                 required
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                className="mt-1.5 block w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 text-sm text-slate-900 transition focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-3 focus:ring-indigo-500/15"
+                className="mt-1.5 block w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 text-sm text-slate-900 transition focus:border-indigo-500 focus:bg-white focus:outline-none"
               />
             </div>
 
             <div>
               <div className="flex items-center justify-between">
                 <label
-                  htmlFor="wpcloud-password"
+                  htmlFor="wpcloud-admin-password"
                   className="block text-xs font-semibold uppercase tracking-wider text-slate-600"
                 >
                   Password
                 </label>
                 <button
                   type="button"
+                  aria-pressed={showPassword}
                   onClick={() => setShowPassword((prev) => !prev)}
                   className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-700"
                 >
                   {showPassword ? (
                     <>
-                      <EyeOff className="h-3.5 w-3.5" /> Hide password
+                      <EyeOff className="h-3.5 w-3.5" aria-hidden="true" /> Hide
+                      password
                     </>
                   ) : (
                     <>
-                      <Eye className="h-3.5 w-3.5" /> Show password
+                      <Eye className="h-3.5 w-3.5" aria-hidden="true" /> Show
+                      password
                     </>
                   )}
                 </button>
               </div>
-              <div className="relative mt-1.5">
-                <input
-                  id="wpcloud-password"
-                  name="password"
-                  type={showPassword ? "text" : "password"}
-                  autoComplete="current-password"
-                  enterKeyHint={requireTotp ? "next" : "done"}
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  className="block w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 text-sm text-slate-900 transition focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-3 focus:ring-indigo-500/15"
-                />
-              </div>
+              <input
+                id="wpcloud-admin-password"
+                name="password"
+                type={showPassword ? "text" : "password"}
+                autoComplete="current-password"
+                enterKeyHint={requireTotp ? "next" : "done"}
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="mt-1.5 block w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 text-sm text-slate-900 transition focus:border-indigo-500 focus:bg-white focus:outline-none"
+              />
             </div>
 
-            {requireTotp && (
+            {(requireTotp || totpEnabled) && (
               <div>
                 <label
-                  htmlFor="wpcloud-totp"
+                  htmlFor="wpcloud-admin-totp"
                   className="block text-xs font-semibold uppercase tracking-wider text-slate-600"
                 >
                   6-Digit Authenticator Code (TOTP 2FA)
                 </label>
                 <input
-                  id="wpcloud-totp"
+                  id="wpcloud-admin-totp"
                   name="totp"
                   type="text"
                   inputMode="numeric"
                   autoComplete="one-time-code"
+                  spellCheck={false}
+                  autoCapitalize="none"
+                  autoCorrect="off"
                   placeholder="123456"
                   maxLength={6}
                   value={totpCode}
                   onChange={(e) => setTotpCode(e.target.value)}
-                  className="mt-1.5 block w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 font-mono text-sm tracking-widest text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-3 focus:ring-indigo-500/15"
+                  className="mt-1.5 block w-full rounded-xl border border-slate-200 bg-slate-50/60 px-3.5 py-2.5 font-mono text-sm tracking-widest text-slate-900 focus:border-indigo-500 focus:bg-white focus:outline-none"
                 />
               </div>
             )}
@@ -178,14 +191,14 @@ export function LoginView({ totpEnabled, onSuccess }: LoginViewProps) {
               disabled={loading}
               className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm shadow-indigo-500/20 transition hover:from-indigo-500 hover:to-violet-500 disabled:opacity-60"
             >
-              <Lock className="h-4 w-4" />
+              <Lock className="h-4 w-4" aria-hidden="true" />
               {loading ? "Signing in..." : "Sign In"}
             </button>
           </form>
 
           <div className="mt-6 rounded-xl border border-slate-100 bg-slate-50/80 p-3.5 text-xs text-slate-600">
             <div className="flex items-center gap-1.5 font-semibold text-slate-700">
-              <Terminal className="h-3.5 w-3.5 text-indigo-600" />
+              <Terminal className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
               Locked out on your VPS?
             </div>
             <p className="mt-1 leading-relaxed text-slate-500">
@@ -200,20 +213,19 @@ export function LoginView({ totpEnabled, onSuccess }: LoginViewProps) {
 
         <div className="mt-6 grid grid-cols-3 gap-2 text-center text-[11px] text-slate-500">
           <div className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200/60 bg-white px-2.5 py-2">
-            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+            <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
             <span>PM2 Untouched</span>
           </div>
           <div className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200/60 bg-white px-2.5 py-2">
-            <Server className="h-3.5 w-3.5 text-indigo-600" />
-            <span>System Node.js</span>
+            <Server className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
+            <span>Admin Surface</span>
           </div>
           <div className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-200/60 bg-white px-2.5 py-2">
-            <KeyRound className="h-3.5 w-3.5 text-violet-600" />
+            <KeyRound className="h-3.5 w-3.5 text-violet-600" aria-hidden="true" />
             <span>Auto Nginx + SSL</span>
           </div>
         </div>
       </div>
-    </div>
+    </main>
   );
 }
-
