@@ -211,7 +211,31 @@ sudo wpcloud restart
 sudo wpcloud logs
 ```
 
-### Upgrading an Existing Production Server
+### Upgrading an Existing Production Server (Zero Downtime)
+
+#### Upgrading from v1 (Single-Admin `:7070`) to Multi-User v2
+1. **Add two DNS `A` records** pointing to your VPS IPv4 (`203.0.113.10`):
+   - `admin.example.com` — Admin Panel
+   - `portal.example.com` — Customer Portal
+2. **Pull & rebuild** (never stops Nginx, PHP-FPM, or MariaDB — live websites have **zero downtime**):
+   ```bash
+   sudo wpcloud update
+   ```
+   *(If `/opt/wpcloud/app` was not installed from git, pull in your clone directory and run `sudo ./scripts/install.sh` instead.)*
+3. **Attach your panel subdomains & Let's Encrypt HTTPS** (needed once after upgrading from v1 because the v1 `wpcloud` script in memory did not include the domain prompt yet; all subsequent `sudo wpcloud update` runs invoke it automatically):
+   ```bash
+   sudo wpcloud configure-domains
+   ```
+   - Opens UFW ports `80`/`443` if active, enables `certbot.timer` + deploy reload hook, issues Let's Encrypt certs for both subdomains, and switches `server.mjs` from `https://YOUR_VPS_IP:7070` to `127.0.0.1:7070` behind Nginx automatically.
+   - If DNS hasn't propagated yet, fallback `https://YOUR_VPS_IP:7070` stays active with zero admin lockout until you re-run `sudo wpcloud configure-domains`.
+4. **Verify automatic data preservation:**
+   - All existing sites, databases, SSL certs, and mail domains remain untouched and automatically map to `ownerId: "admin"`.
+   - Confirm everything is healthy with `sudo wpcloud doctor` and `sudo wpcloud status`.
+5. **Post-upgrade optional steps:**
+   - **Enable `https://webmail.<domain>` on existing mail domains:** Add an `A` record for `webmail` -> your VPS IPv4, then click **Issue Mail & Webmail SSL** once on each domain in **Admin -> Mail Server** (expands the existing `mail.<domain>` cert into a SAN cert with zero mail downtime).
+   - **Enable customer self-service password-reset emails:** Set **System From Email** in **Admin -> Settings** (must be a verified sender if using an SMTP relay like Brevo, SES, or Mailgun).
+
+#### Routine Future Updates
 Run either:
 ```bash
 sudo wpcloud update
@@ -219,7 +243,7 @@ sudo wpcloud update
 or pull manually and re-run the installer:
 ```bash
 cd /opt/wpcloud/app
-git pull origin main
+sudo git pull origin main
 sudo ./scripts/install.sh
 ```
 Both methods preserve `/opt/wpcloud/config/secrets.env`, `/opt/wpcloud/config/config.json` domain settings, `/opt/wpcloud/data/panel-db.json`, existing WordPress files/owners under `/opt/wpcloud/sites/`, mail storage under `/opt/wpcloud/mail/`, and live Nginx/MariaDB/PHP-FPM processes with **zero downtime for hosted sites**.
