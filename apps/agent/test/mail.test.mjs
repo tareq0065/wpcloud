@@ -55,6 +55,11 @@ test("AgentEngine provisions Maildir mailbox, generates real 2048-bit RSA DKIM k
     const passwdText = await fs.readFile(path.join(tmpRoot, "mail", "users.passwd"), "utf8");
     assert.match(passwdText, /^info@example\.com:\{SSHA256\}/m);
     assert.match(passwdText, /storage=2048M/);
+    // Verify exact Dovecot passwd-file column alignment: user:pass:uid:gid:gecos:home:shell:extra
+    const passwdCols = passwdText.trim().split(":");
+    assert.equal(passwdCols[0], "info@example.com");
+    assert.equal(passwdCols[5], mb.mailboxRoot);
+    assert.equal(passwdCols.slice(7).join(":"), "userdb_quota_rule=*:storage=2048M");
 
     const okAuth = await engine.verifyMailboxCredentials(
       "info@example.com",
@@ -401,6 +406,112 @@ test("Maildir actions support rich MIME, CID inline images, drafts, flags, move,
     );
     assert.equal(draftDetail.detail.bcc, "audit@example.com");
     assert.match(draftDetail.detail.htmlBody, /Updated draft/);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("listMaildirMessages sorts strictly in received descending order and paginates with hasMore/nextOffset", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "wpcloud-mail-sort-"));
+  try {
+    const engine = new AgentEngine({ wpcloudRoot: tmpRoot, dryRun: true });
+    const mb = await engine.provisionMailboxAccount({
+      domain: "example.com",
+      localPart: "inboxtest",
+      email: "inboxtest@example.com",
+      password: "SortPassword123!",
+      quotaMb: 1024,
+    });
+
+    const curDir = path.join(mb.maildirRoot, "cur");
+    const newDir = path.join(mb.maildirRoot, "new");
+
+    // Oldest message
+    await fs.writeFile(
+      path.join(curDir, "1700000001.M1P1.host:2,S"),
+      [
+        "Received: from mail.sender.test by mail.example.com; Mon, 16 Nov 2026 08:00:00 +0000 (UTC)",
+        "From: oldest@example.org",
+        "To: inboxtest@example.com",
+        "Subject: Message 1 Oldest",
+        "Date: Mon, 16 Nov 2026 07:55:00 +0000 (BDT)",
+        "",
+        "Body 1",
+      ].join("\r\n"),
+      "utf8"
+    );
+
+    // Middle message (has parenthesized TZ in Date)
+    await fs.writeFile(
+      path.join(curDir, "1700000002.M2P1.host:2,S"),
+      [
+        "From: middle@example.org",
+        "To: inboxtest@example.com",
+        "Subject: Message 2 Middle",
+        "Date: Wed, 18 Nov 2026 12:00:00 +0600 (BDT)",
+        "",
+        "Body 2",
+      ].join("\r\n"),
+      "utf8"
+    );
+
+    // Newest received message (arrived today even though sender Date was earlier)
+    await fs.writeFile(
+      path.join(newDir, "1700000003.M3P1.host"),
+      [
+        "Received: from mail-sor-f41.google.com by mail.example.com; Fri, 20 Nov 2026 18:30:00 +0000",
+        "From: newest@example.org",
+        "To: inboxtest@example.com",
+        "Subject: Message 3 Newest Received",
+        "Date: Tue, 17 Nov 2026 09:00:00 +0000",
+        "",
+        "Body 3",
+      ].join("\r\n"),
+      "utf8"
+    );
+
+    // Bogus future year 2099 message — must be clamped to mtime, not pinned above everything
+    const bogusPath = path.join(curDir, "1700000000.M0P1.host:2,S");
+    await fs.writeFile(
+      bogusPath,
+      [
+        "From: spam@example.org",
+        "To: inboxtest@example.com",
+        "Subject: Bogus Future Date",
+        "Date: Fri, 01 Jan 2099 00:00:00 +0000",
+        "",
+        "Body 0",
+      ].join("\r\n"),
+      "utf8"
+    );
+    const pastTime = new Date("2026-11-10T00:00:00Z");
+    await fs.utimes(bogusPath, pastTime, pastTime);
+
+    // Page 1 (limit 2)
+    const page1 = await listMaildirMessages(mb.maildirRoot, "INBOX", {
+      offset: 0,
+      limit: 2,
+    });
+    assert.equal(page1.total, 4);
+    assert.equal(page1.hasMore, true);
+    assert.equal(page1.nextOffset, 2);
+    assert.deepEqual(
+      page1.messages.map((m) => m.subject),
+      ["Message 3 Newest Received", "Message 2 Middle"]
+    );
+
+    // Page 2 (offset 2, limit 2)
+    const page2 = await listMaildirMessages(mb.maildirRoot, "INBOX", {
+      offset: page1.nextOffset,
+      limit: 2,
+    });
+    assert.equal(page2.total, 4);
+    assert.equal(page2.hasMore, false);
+    assert.equal(page2.nextOffset, 4);
+    assert.deepEqual(
+      page2.messages.map((m) => m.subject),
+      ["Message 1 Oldest", "Bogus Future Date"]
+    );
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
