@@ -1056,6 +1056,88 @@ function WebmailContent() {
     }
   }
 
+  async function deleteSingleThreadMessage(msg: MaildirMessageDetail) {
+    setActionBusy(true);
+    const permanent = msg.folder === ".Trash";
+    try {
+      const data = await postWebmailJson({
+        action: "delete",
+        folder: msg.folder,
+        id: msg.id,
+        permanent,
+      });
+
+      const deletedKey = threadMessageKey(msg);
+      const remainingThread = threadMessages.filter(
+        (m) => threadMessageKey(m) !== deletedKey
+      );
+
+      // Update left message list only if that specific folder/message is displayed there
+      let removedFromList = false;
+      setMessages((prev) => {
+        const next = prev.filter(
+          (m) => !(m.folder === msg.folder && m.id === msg.id)
+        );
+        removedFromList = next.length !== prev.length;
+        return next;
+      });
+      if (removedFromList) {
+        nextOffsetRef.current = Math.max(0, nextOffsetRef.current - 1);
+        setTotalMessages((prev) => Math.max(0, prev - 1));
+      }
+      setSelectedIds((prev) => {
+        if (!prev.has(msg.id)) return prev;
+        const next = new Set(prev);
+        next.delete(msg.id);
+        return next;
+      });
+
+      if (remainingThread.length === 0) {
+        setSelectedId(null);
+        setSelectedDetail(null);
+        setThreadMessages([]);
+        setInlineComposer(null);
+      } else {
+        setThreadMessages(remainingThread);
+        const latestRemaining = remainingThread[remainingThread.length - 1];
+        setExpandedThreadKeys((prev) => {
+          const next = new Set(prev);
+          next.delete(deletedKey);
+          if (latestRemaining) next.add(threadMessageKey(latestRemaining));
+          return next;
+        });
+        if (
+          selectedDetail &&
+          threadMessageKey(selectedDetail) === deletedKey &&
+          latestRemaining
+        ) {
+          setSelectedId(latestRemaining.id);
+          setSelectedDetail(latestRemaining);
+        }
+      }
+
+      const permCount = Number(data.permanentlyDeletedCount || 0);
+      const isReplyCard = msg.folder === ".Sent";
+      showBanner(
+        permCount > 0
+          ? isReplyCard
+            ? "Reply permanently deleted."
+            : "Message permanently deleted."
+          : isReplyCard
+            ? "Reply moved to Trash."
+            : "Message moved to Trash."
+      );
+      void refreshMeta();
+    } catch (err: unknown) {
+      showBanner(
+        err instanceof Error ? err.message : "Failed to delete message",
+        "error"
+      );
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
   async function handleEmptyCurrentFolder() {
     if (activeFolder !== ".Trash" && activeFolder !== ".Junk") return;
     setActionBusy(true);
@@ -2581,6 +2663,26 @@ function WebmailContent() {
                                     className="rounded-lg p-1.5 text-slate-500 hover:bg-indigo-50 hover:text-indigo-700"
                                   >
                                     <Forward className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={actionBusy}
+                                    title={
+                                      msg.folder === ".Trash"
+                                        ? "Delete this message forever"
+                                        : "Delete this message"
+                                    }
+                                    aria-label={
+                                      msg.folder === ".Trash"
+                                        ? "Delete this message forever"
+                                        : "Delete this message"
+                                    }
+                                    onClick={() =>
+                                      void deleteSingleThreadMessage(msg)
+                                    }
+                                    className="rounded-lg p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-600 disabled:opacity-50"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                                   </button>
                                 </div>
                               </div>
