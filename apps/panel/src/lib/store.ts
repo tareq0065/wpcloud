@@ -2896,6 +2896,170 @@ export async function toggleOrDeleteSite(
   });
 }
 
+/**
+ * Reassigns an existing WordPress site (and optionally its matching mail domain & mailboxes)
+ * between Admin and a Customer account, enforcing target domain limits and immediately
+ * recalculating storage quotas and maintenance mode for both old and new owners.
+ */
+export async function assignSiteOwner(
+  siteId: string,
+  targetOwnerId: string,
+  actor: Actor = DEFAULT_ADMIN_ACTOR,
+  options?: { includeMailDomain?: boolean }
+): Promise<{
+  site: SiteRecord;
+  previousOwnerId: string;
+  mailDomainTransferred: boolean;
+  mailboxesTransferred: number;
+  targetUser?: UserRecord;
+  previousUser?: UserRecord;
+}> {
+  if (actor.role !== "admin") {
+    throw createHttpError(
+      "Forbidden: only administrators can reassign site ownership.",
+      403
+    );
+  }
+
+  return withDbLock(async () => {
+    const db = await getDb();
+    const engine = getAgentEngine();
+
+    const site = db.sites.find((s) => s.id === siteId);
+    if (!site) {
+      throw createHttpError("Site not found", 404);
+    }
+
+    const cleanTarget = (targetOwnerId || "").trim();
+    if (!cleanTarget) {
+      throw createHttpError("Target ownerId is required.", 400);
+    }
+
+    let targetUser: UserRecord | undefined;
+    if (cleanTarget !== "admin") {
+      targetUser = db.users.find((u) => u.id === cleanTarget);
+      if (!targetUser) {
+        throw createHttpError("Target customer account not found.", 404);
+      }
+    }
+
+    const previousOwnerId = site.ownerId || "admin";
+    const includeMailDomain = options?.includeMailDomain !== false;
+    const domainLower = site.domain.toLowerCase();
+
+    // Enforce target customer's domain/site limit when assigning a domain they do not already hold
+    if (targetUser && previousOwnerId !== cleanTarget) {
+      const ownedDomains = getOwnedDomainsSet(db, cleanTarget);
+      if (
+        !ownedDomains.has(domainLower) &&
+        ownedDomains.size >= targetUser.maxSites
+      ) {
+        throw createHttpError(
+          `Customer ${targetUser.email} has reached their domain limit (${ownedDomains.size}/${targetUser.maxSites}). Increase their domain limit in Customers before assigning this site.`,
+          403
+        );
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    let mailDomainTransferred = false;
+    let mailboxesTransferred = 0;
+
+    // Transfer matching mail domain, mailboxes, and sync jobs if requested and owned by previousOwnerId
+    if (includeMailDomain) {
+      const matchingMailDomain = db.mailServer.domains.find(
+        (d) => d.domain.toLowerCase() === domainLower
+      );
+      if (
+        matchingMailDomain &&
+        (matchingMailDomain.ownerId || "admin") === previousOwnerId
+      ) {
+        if (previousOwnerId !== cleanTarget) {
+          matchingMailDomain.ownerId = cleanTarget;
+          mailDomainTransferred = true;
+        }
+        for (const mb of db.mailServer.mailboxes) {
+          if (
+            mb.domainId === matchingMailDomain.id ||
+            (mb.domain.toLowerCase() === domainLower &&
+              (mb.ownerId || "admin") === previousOwnerId)
+          ) {
+            if ((mb.ownerId || "admin") !== cleanTarget) {
+              mb.ownerId = cleanTarget;
+              mailboxesTransferred++;
+            }
+          }
+        }
+        for (const job of db.mailServer.syncJobs) {
+          const targetDomain = job.targetEmail.split("@")[1]?.toLowerCase();
+          if (
+            targetDomain === domainLower &&
+            (job.ownerId || "admin") === previousOwnerId
+          ) {
+            job.ownerId = cleanTarget;
+          }
+        }
+      }
+    }
+
+    // Update site ownership & matching job history
+    site.ownerId = cleanTarget;
+    site.diskUsageMb = await engine.getDirectoryDiskUsageMb(
+      path.join(engine.wpcloudRoot, "sites", site.domain)
+    );
+    site.updatedAt = nowIso;
+
+    for (const job of db.jobs) {
+      if (
+        job.targetDomain.toLowerCase() === domainLower &&
+        (job.ownerId || "admin") === previousOwnerId
+      ) {
+        job.ownerId = cleanTarget;
+      }
+    }
+
+    // If moving to Admin, clear any customer storage-exceeded maintenance mode immediately
+    if (cleanTarget === "admin" && site.maintenanceReason === "storage_exceeded") {
+      site.maintenanceReason = null;
+      if (site.status === "running") {
+        await writeSiteMaintenanceNginx(engine, site, false);
+      }
+    }
+
+    await saveDbUnlocked(db);
+
+    let updatedPreviousUser: UserRecord | undefined;
+    let updatedTargetUser: UserRecord | undefined;
+
+    if (
+      previousOwnerId !== "admin" &&
+      previousOwnerId !== cleanTarget &&
+      db.users.some((u) => u.id === previousOwnerId)
+    ) {
+      updatedPreviousUser = await reconcileUserStorageAndMaintenanceInternal(
+        db,
+        previousOwnerId
+      );
+    }
+
+    if (cleanTarget !== "admin" && db.users.some((u) => u.id === cleanTarget)) {
+      updatedTargetUser = await reconcileUserStorageAndMaintenanceInternal(
+        db,
+        cleanTarget
+      );
+    }
+
+    return {
+      site,
+      previousOwnerId,
+      mailDomainTransferred,
+      mailboxesTransferred,
+      targetUser: updatedTargetUser,
+      previousUser: updatedPreviousUser,
+    };
+  });
+}
+
 // ============================================================================
 // Mail Server (Actor-Scoped Domains, Mailboxes, Webmail SSL & IMAP Sync)
 // ============================================================================

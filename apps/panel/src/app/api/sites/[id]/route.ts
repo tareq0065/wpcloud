@@ -10,8 +10,13 @@ import {
   WpSmtpConfigSchema,
 } from "@wpcloud/shared";
 import { verifyPassword } from "@/lib/auth";
-import { errorJsonResponse, requireScopedActor } from "@/lib/request-actor";
 import {
+  enrichUserForAdmin,
+  errorJsonResponse,
+  requireScopedActor,
+} from "@/lib/request-actor";
+import {
+  assignSiteOwner,
   canAccessOwner,
   checkSiteDnsAndProtectEmail,
   executeSiteWpCli,
@@ -48,7 +53,12 @@ export async function GET(
 
     const configs = await getSiteGeneratedConfigs(id, auth.actor);
     const dnsReport = await checkSiteDnsAndProtectEmail(id, auth.actor);
-    const site = await getSiteForActor(id, auth.actor);
+    const site = (await getSiteForActor(id, auth.actor)) || rawSite;
+
+    const nowMs = Date.now();
+    const matchingMailDomain = db.mailServer.domains.find(
+      (d) => d.domain.toLowerCase() === site.domain.toLowerCase()
+    );
 
     return NextResponse.json({
       site,
@@ -59,6 +69,12 @@ export async function GET(
         ? {
             vpsIpv6: db.settings.vpsIpv6,
             adminerPort: db.settings.adminerPort,
+            users: db.users.map((u) => enrichUserForAdmin(u, db, nowMs)),
+            hasMatchingMailDomain: Boolean(
+              matchingMailDomain &&
+                (matchingMailDomain.ownerId || "admin") ===
+                  (site.ownerId || "admin")
+            ),
           }
         : {
             portalDomain: db.settings.portalDomain,
@@ -191,6 +207,38 @@ export async function PATCH(
       await toggleOrDeleteSite(id, "enable", auth.actor);
       const updatedSite = await getSiteForActor(id, auth.actor);
       return NextResponse.json({ ok: true, site: updatedSite });
+    }
+
+    if (body.action === "assign_owner") {
+      if (auth.actor.role !== "admin") {
+        return NextResponse.json(
+          { error: "Forbidden: only administrators can reassign site ownership." },
+          { status: 403 }
+        );
+      }
+      const ownerId = z.string().trim().min(1).parse(body.ownerId);
+      const includeMailDomain =
+        typeof body.includeMailDomain === "boolean"
+          ? body.includeMailDomain
+          : true;
+      const res = await assignSiteOwner(id, ownerId, auth.actor, {
+        includeMailDomain,
+      });
+      const db = await getDb();
+      const nowMs = Date.now();
+      return NextResponse.json({
+        ok: true,
+        site: res.site,
+        previousOwnerId: res.previousOwnerId,
+        mailDomainTransferred: res.mailDomainTransferred,
+        mailboxesTransferred: res.mailboxesTransferred,
+        targetUser: res.targetUser
+          ? enrichUserForAdmin(res.targetUser, db, nowMs)
+          : null,
+        previousUser: res.previousUser
+          ? enrichUserForAdmin(res.previousUser, db, nowMs)
+          : null,
+      });
     }
 
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });

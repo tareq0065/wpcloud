@@ -19,6 +19,13 @@ export interface SiteOwnerInfo {
   id: string;
   email: string;
   name: string;
+  maxSites?: number;
+  siteCount?: number;
+  mailDomainCount?: number;
+  storageLimitMb?: number;
+  storageUsedMb?: number;
+  storageExceeded?: boolean;
+  status?: "active" | "suspended";
 }
 
 interface SitesTableProps {
@@ -30,6 +37,7 @@ interface SitesTableProps {
   emptyActionHref?: string;
   emptyImportHref?: string;
   initialOwnerFilter?: "all" | "admin" | "customers";
+  onAssignOwner?: (site: SiteRecord) => void;
 }
 
 function formatDiskSize(mb: number): string {
@@ -47,6 +55,7 @@ export function SitesTable({
   emptyActionHref,
   emptyImportHref,
   initialOwnerFilter = "all",
+  onAssignOwner,
 }: SitesTableProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [ownerFilter, setOwnerFilter] = useState<"all" | "admin" | "customers">(
@@ -428,12 +437,27 @@ export function SitesTable({
                     </td>
 
                     <td className="px-5 py-4 text-right">
-                      <Link
-                        href={`${siteHrefPrefix}/${site.id}`}
-                        className="inline-flex items-center justify-center rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
-                      >
-                        Manage
-                      </Link>
+                      <div className="inline-flex items-center justify-end gap-2">
+                        {role === "admin" && onAssignOwner && (
+                          <button
+                            type="button"
+                            onClick={() => onAssignOwner(site)}
+                            className="inline-flex items-center justify-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                          >
+                            <UserCheck
+                              className="h-3.5 w-3.5"
+                              aria-hidden="true"
+                            />
+                            Assign
+                          </button>
+                        )}
+                        <Link
+                          href={`${siteHrefPrefix}/${site.id}`}
+                          className="inline-flex items-center justify-center rounded-xl border border-slate-200 bg-white px-3.5 py-1.5 text-xs font-semibold text-slate-800 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                        >
+                          Manage
+                        </Link>
+                      </div>
                     </td>
                   </tr>
                 );

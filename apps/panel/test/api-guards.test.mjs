@@ -1683,5 +1683,64 @@ test("HTTP route validation blocks wp_cli flag injection and non-finite mailbox 
       );
       assert.equal(badQuotaRes.status, 400);
     }
+
+    // Admin-only assign_owner API route + customer forbidden check + sanitized quota response
+    const customer = await createUser({
+      email: "assignee@example.com",
+      name: "Assignee",
+      password: "Password123!",
+      maxSites: 2,
+      storageLimitGb: 10,
+      billingCycleYears: 1,
+      autoRenew: false,
+    });
+    const customerToken = createUserSessionToken({
+      userId: customer.id,
+      email: customer.email,
+    });
+
+    const custAssignRes = await siteByIdRoute.PATCH(
+      makeReq(`/api/sites/${siteRes.site.id}`, {
+        method: "PATCH",
+        surface: "portal",
+        cookies: { [USER_SESSION_COOKIE]: customerToken },
+        json: { action: "assign_owner", ownerId: customer.id },
+      }),
+      { params: Promise.resolve({ id: siteRes.site.id }) }
+    );
+    assert.equal(custAssignRes.status, 403);
+
+    const adminAssignRes = await siteByIdRoute.PATCH(
+      makeReq(`/api/sites/${siteRes.site.id}`, {
+        method: "PATCH",
+        surface: "admin",
+        cookies: { [ADMIN_SESSION_COOKIE]: adminToken },
+        json: {
+          action: "assign_owner",
+          ownerId: customer.id,
+          includeMailDomain: true,
+        },
+      }),
+      { params: Promise.resolve({ id: siteRes.site.id }) }
+    );
+    assert.equal(adminAssignRes.status, 200);
+    const assignBody = await adminAssignRes.json();
+    assert.equal(assignBody.site.ownerId, customer.id);
+    assert.equal(assignBody.targetUser.id, customer.id);
+    assert.equal(assignBody.targetUser.siteCount, 1);
+    assert.equal("passwordHash" in assignBody.targetUser, false);
+
+    // Customer can now access their newly assigned site on the portal
+    const custSiteGet = await siteByIdRoute.GET(
+      makeReq(`/api/sites/${siteRes.site.id}`, {
+        surface: "portal",
+        cookies: { [USER_SESSION_COOKIE]: customerToken },
+      }),
+      { params: Promise.resolve({ id: siteRes.site.id }) }
+    );
+    assert.equal(custSiteGet.status, 200);
+    const custSiteBody = await custSiteGet.json();
+    assert.equal(custSiteBody.site.id, siteRes.site.id);
+    assert.equal("users" in custSiteBody, false);
   });
 });
