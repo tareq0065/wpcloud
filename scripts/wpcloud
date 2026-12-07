@@ -295,6 +295,13 @@ case "${CMD}" in
         systemctl restart wpcloud-panel.service || true
       fi
     fi
+    if [[ -f "/etc/dovecot/conf.d/99-wpcloud.conf" ]]; then
+      echo "=== Syncing WPCloud Mail Stack (Postfix + Dovecot LMTP + OpenDKIM) ==="
+      SOURCE_NODE="$(resolve_node_bin || true)"
+      if [[ -n "${SOURCE_NODE}" && -x "${SOURCE_NODE}" ]]; then
+        WPCLOUD_ROOT="${WPCLOUD_ROOT}" "${SOURCE_NODE}" -e "import('${WPCLOUD_ROOT}/app/apps/agent/dist/engine.js').then(async ({ AgentEngine }) => { const e = new AgentEngine(); const s = await e.setupMailServerStack(); console.log('Mail stack synced:', s); })" || true
+      fi
+    fi
     ;;
   rebuild)
     run_rebuild

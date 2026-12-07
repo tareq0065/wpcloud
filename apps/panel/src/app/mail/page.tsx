@@ -51,8 +51,10 @@ import {
   WebmailComposer,
   type ComposeDraftState,
 } from "@/components/WebmailComposer";
+import { InfiniteScrollSentinel } from "@/components/InfiniteScrollSentinel";
 
 const STARRED_FOLDER_ID = "__STARRED__";
+const PAGE_SIZE = 40;
 
 function extractEmailAddress(raw: string): string {
   const angle = raw.match(/<([^<>\s]+@[^<>\s]+)>/);
@@ -272,10 +274,15 @@ function WebmailContent() {
   const [unreadOnly, setUnreadOnly] = useState(false);
   const [messages, setMessages] = useState<MaildirMessageSummary[]>([]);
   const [totalMessages, setTotalMessages] = useState(0);
+  const [hasMoreMessages, setHasMoreMessages] = useState(false);
   const [loadingMessages, setLoadingMessages] = useState(false);
+  const [loadingMoreMessages, setLoadingMoreMessages] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [confirmEmptyFolder, setConfirmEmptyFolder] = useState(false);
   const [actionBusy, setActionBusy] = useState(false);
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const fetchSeqRef = useRef(0);
+  const nextOffsetRef = useRef(0);
 
   // Reading pane state
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -380,32 +387,101 @@ function WebmailContent() {
   }, [buildWebmailUrl, devDomainParam]);
 
   const loadFolderMessages = useCallback(
-    async (folder: string, q: string, unreadFilter: boolean) => {
-      setLoadingMessages(true);
+    async (
+      folder: string,
+      q: string,
+      unreadFilter: boolean,
+      append = false
+    ) => {
+      const seq = ++fetchSeqRef.current;
+      const offset = append ? nextOffsetRef.current : 0;
+
+      if (append) {
+        setLoadingMoreMessages(true);
+      } else {
+        setLoadingMessages(true);
+        setLoadingMoreMessages(false);
+        nextOffsetRef.current = 0;
+        if (listScrollRef.current) {
+          listScrollRef.current.scrollTop = 0;
+        }
+      }
+
       try {
         const params: Record<string, string> = {
           action: "messages",
           folder,
-          limit: "100",
+          offset: String(offset),
+          limit: String(PAGE_SIZE),
           q,
         };
         if (unreadFilter) params.unreadOnly = "1";
         const res = await fetch(buildWebmailUrl(params));
+        if (seq !== fetchSeqRef.current) return;
         if (res.status === 401) {
           setAuthenticated(false);
           return;
         }
         const data = await res.json();
+        if (seq !== fetchSeqRef.current) return;
         if (res.ok) {
-          setMessages(data.messages || []);
-          setTotalMessages(data.total || 0);
+          const incoming = (data.messages || []) as MaildirMessageSummary[];
+          const total = Number(data.total || 0);
+          const computedNextOffset =
+            typeof data.nextOffset === "number"
+              ? data.nextOffset
+              : offset + incoming.length;
+          const computedHasMore =
+            typeof data.hasMore === "boolean"
+              ? data.hasMore
+              : computedNextOffset < total;
+
+          nextOffsetRef.current = computedNextOffset;
+          setTotalMessages(total);
+          setHasMoreMessages(computedHasMore);
+
+          if (append) {
+            setMessages((prev) => {
+              const seen = new Set(prev.map((m) => `${m.folder}:${m.id}`));
+              const merged = [...prev];
+              for (const item of incoming) {
+                const key = `${item.folder}:${item.id}`;
+                if (!seen.has(key)) {
+                  seen.add(key);
+                  merged.push(item);
+                }
+              }
+              return merged;
+            });
+          } else {
+            setMessages(incoming);
+          }
         }
       } finally {
-        setLoadingMessages(false);
+        if (seq === fetchSeqRef.current) {
+          setLoadingMessages(false);
+          setLoadingMoreMessages(false);
+        }
       }
     },
     [buildWebmailUrl]
   );
+
+  const handleLoadMoreMessages = useCallback(async () => {
+    if (!authenticated || loadingMessages || loadingMoreMessages || !hasMoreMessages) {
+      return;
+    }
+    await loadFolderMessages(activeFolder, searchQuery, unreadOnly, true);
+  }, [
+    authenticated,
+    loadingMessages,
+    loadingMoreMessages,
+    hasMoreMessages,
+    loadFolderMessages,
+    activeFolder,
+    searchQuery,
+    unreadOnly,
+  ]);
 
   useEffect(() => {
     void loadSession();
@@ -807,6 +883,7 @@ function WebmailContent() {
       setMessages((prev) =>
         prev.filter((m) => !removedKeys.has(`${m.folder}:${m.id}`))
       );
+      nextOffsetRef.current = Math.max(0, nextOffsetRef.current - targets.length);
       setTotalMessages((prev) => Math.max(0, prev - targets.length));
       setSelectedIds((prev) => {
         const next = new Set(prev);
@@ -855,6 +932,7 @@ function WebmailContent() {
       setMessages((prev) =>
         prev.filter((m) => !removedKeys.has(`${m.folder}:${m.id}`))
       );
+      nextOffsetRef.current = Math.max(0, nextOffsetRef.current - targets.length);
       setTotalMessages((prev) => Math.max(0, prev - targets.length));
       setSelectedIds((prev) => {
         const next = new Set(prev);
@@ -896,6 +974,8 @@ function WebmailContent() {
       });
       setMessages([]);
       setTotalMessages(0);
+      setHasMoreMessages(false);
+      nextOffsetRef.current = 0;
       setSelectedIds(new Set());
       setSelectedId(null);
       setSelectedDetail(null);
@@ -1686,9 +1766,12 @@ function WebmailContent() {
               </div>
             )}
 
-          {/* Message Rows */}
-          <div className="max-h-[72vh] flex-1 divide-y divide-slate-100 overflow-y-auto">
-            {messages.length === 0 ? (
+          {/* Message Rows (Reusable Infinite Scroll across all folders) */}
+          <div
+            ref={listScrollRef}
+            className="max-h-[72vh] flex-1 divide-y divide-slate-100 overflow-y-auto"
+          >
+            {messages.length === 0 && !loadingMessages ? (
               <div className="px-4 py-14 text-center text-xs text-slate-400">
                 {searchQuery || unreadOnly
                   ? "No messages match your filter."
@@ -1870,6 +1953,19 @@ function WebmailContent() {
                 );
               })
             )}
+            <InfiniteScrollSentinel
+              rootRef={listScrollRef}
+              hasMore={hasMoreMessages}
+              loading={loadingMoreMessages}
+              onLoadMore={handleLoadMoreMessages}
+              loadingLabel="Loading older messages..."
+              loadMoreLabel="Load more messages"
+              endLabel={
+                messages.length > 0 && !loadingMessages
+                  ? `Showing all ${totalMessages} message${totalMessages === 1 ? "" : "s"}`
+                  : undefined
+              }
+            />
           </div>
         </section>
 

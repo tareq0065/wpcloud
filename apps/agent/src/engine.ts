@@ -1616,8 +1616,9 @@ export class AgentEngine {
     } catch {
       passwdLines = [];
     }
+    // Dovecot passwd-file format: user:password:uid:gid:gecos:home:shell:extra_fields (4 colons before home)
     passwdLines.push(
-      `${cleanEmail}:${dovecotHash}:::::${mailboxRoot}::userdb_quota_rule=*:storage=${params.quotaMb}M`
+      `${cleanEmail}:${dovecotHash}::::${mailboxRoot}::userdb_quota_rule=*:storage=${params.quotaMb}M`
     );
     await fs.writeFile(passwdPath, passwdLines.join("\n") + "\n", {
       encoding: "utf8",
@@ -1675,6 +1676,12 @@ export class AgentEngine {
         allowFail: true,
       });
       await this.runSafeCommand(
+        "mail.chmod_maps",
+        "chmod",
+        ["644", domainsPath, vmailboxPath, `${vmailboxPath}.db`],
+        { allowFail: true }
+      );
+      await this.runSafeCommand(
         "mail.chown_vmail",
         "chown",
         ["-R", "vmail:vmail", mailboxRoot],
@@ -1684,6 +1691,12 @@ export class AgentEngine {
         "mail.chown_passwd",
         "chown",
         ["root:dovecot", passwdPath],
+        { allowFail: true }
+      );
+      await this.runSafeCommand(
+        "mail.reload_postfix",
+        "systemctl",
+        ["reload", "postfix"],
         { allowFail: true }
       );
     }
@@ -1848,11 +1861,11 @@ export class AgentEngine {
       ]);
     }
 
-    // Install packages non-interactively if missing
+    // Install packages non-interactively if missing (including dovecot-lmtpd for Postfix -> Dovecot delivery)
     const dovecotCheck = await this.runSafeCommand(
       "mail.pkg_check",
       "dpkg",
-      ["-s", "dovecot-imapd", "dovecot-pop3d", "postfix", "opendkim"],
+      ["-s", "dovecot-imapd", "dovecot-pop3d", "dovecot-lmtpd", "postfix", "opendkim"],
       { allowFail: true }
     );
     if (dovecotCheck.exitCode !== 0) {
@@ -1911,6 +1924,31 @@ export class AgentEngine {
       }
     }
 
+    // Repair legacy 5-colon passwd-file entries (:::::/path -> ::::/path) so Dovecot LMTP userdb resolves home cleanly
+    try {
+      const existingPasswd = await fs.readFile(passwdPath, "utf8");
+      const repairedPasswd = existingPasswd
+        .split(/\r?\n/)
+        .map((line) => {
+          const marker = `:::::${mailboxesDir}`;
+          return line.includes(marker)
+            ? line.replace(marker, `::::${mailboxesDir}`)
+            : line;
+        })
+        .join("\n");
+      if (repairedPasswd !== existingPasswd) {
+        await fs.writeFile(passwdPath, repairedPasswd, {
+          encoding: "utf8",
+          mode: 0o640,
+        });
+      }
+    } catch {
+      // ignore if empty
+    }
+
+    await this.runSafeCommand("mail.chmod_dirs", "chmod", ["755", mailDir, mailboxesDir], {
+      allowFail: true,
+    });
     await this.runSafeCommand("mail.chown_mailboxes", "chown", ["-R", "vmail:vmail", mailboxesDir], {
       allowFail: true,
     });
@@ -1926,8 +1964,13 @@ export class AgentEngine {
     const vmailUid = vmailUidRes.stdout.trim() || "5000";
     const vmailGid = vmailGidRes.stdout.trim() || "5000";
 
-    const sslCert = path.join(this.wpcloudRoot, "ssl", "panel", "cert.pem");
-    const sslKey = path.join(this.wpcloudRoot, "ssl", "panel", "key.pem");
+    const issuedMailCerts = await this.getMailDomainsWithCerts();
+    const sslCert =
+      issuedMailCerts[0]?.certPath ||
+      path.join(this.wpcloudRoot, "ssl", "panel", "cert.pem");
+    const sslKey =
+      issuedMailCerts[0]?.keyPath ||
+      path.join(this.wpcloudRoot, "ssl", "panel", "key.pem");
 
     // Configure Dovecot (IMAP 993 + POP3 995 for Gmail Web + LMTP + SASL)
     const sniDovecotBlocks = await this.buildDovecotSniBlocks();
@@ -1937,6 +1980,7 @@ mail_location = maildir:${mailboxesDir}/%d/%n/Maildir
 mail_uid = ${vmailUid}
 mail_gid = ${vmailGid}
 first_valid_uid = 100
+auth_username_format = %Lu
 ssl = yes
 ssl_cert = <${sslCert}
 ssl_key = <${sslKey}
@@ -1944,12 +1988,13 @@ auth_mechanisms = plain login
 
 passdb {
   driver = passwd-file
-  args = scheme=SHA512-CRYPT username_format=%u ${passwdPath}
+  args = scheme=SHA512-CRYPT username_format=%Lu ${passwdPath}
 }
 
 userdb {
   driver = passwd-file
-  args = username_format=%u ${passwdPath}
+  args = username_format=%Lu ${passwdPath}
+  default_fields = uid=${vmailUid} gid=${vmailGid} home=${mailboxesDir}/%d/%n
 }
 
 service auth {
@@ -1957,6 +2002,11 @@ service auth {
     mode = 0660
     user = postfix
     group = postfix
+  }
+  unix_listener auth-userdb {
+    mode = 0600
+    user = vmail
+    group = vmail
   }
 }
 
@@ -1971,32 +2021,50 @@ ${sniDovecotBlocks}
 `;
     await fs.writeFile("/etc/dovecot/conf.d/99-wpcloud.conf", dovecotConf, "utf8");
 
-    // Configure Postfix
+    // Configure Postfix (non-chrooted smtpd so virtual_mailbox_maps & SNI reloads never fail in chroot)
     await this.runSafeCommand("mail.postmap_vmailbox", "postmap", [vmailboxPath]);
+    await this.runSafeCommand(
+      "mail.chmod_maps",
+      "chmod",
+      ["644", domainsPath, vmailboxPath, `${vmailboxPath}.db`],
+      { allowFail: true }
+    );
     await this.runSafeCommand("mail.postconf", "postconf", [
       "-e",
+      "inet_interfaces=all",
+      "inet_protocols=all",
+      "mydestination=localhost",
       `virtual_mailbox_domains=${domainsPath}`,
       `virtual_mailbox_maps=hash:${vmailboxPath}`,
       "virtual_transport=lmtp:unix:private/dovecot-lmtp",
       "smtpd_sasl_type=dovecot",
       "smtpd_sasl_path=private/auth",
       "smtpd_sasl_auth_enable=yes",
+      "smtpd_relay_restrictions=permit_mynetworks,permit_sasl_authenticated,defer_unauth_destination",
+      "smtpd_recipient_restrictions=permit_mynetworks,permit_sasl_authenticated,reject_unauth_destination",
       `smtpd_tls_cert_file=${sslCert}`,
       `smtpd_tls_key_file=${sslKey}`,
       "smtpd_tls_security_level=may",
       "smtp_tls_security_level=may",
       "milter_default_action=accept",
       "milter_protocol=6",
-      "smtpd_milters=inet:localhost:8891",
-      "non_smtpd_milters=inet:localhost:8891",
+      "smtpd_milters=inet:127.0.0.1:8891",
+      "non_smtpd_milters=inet:127.0.0.1:8891",
     ]);
+
+    await this.runSafeCommand(
+      "mail.postfix_smtp",
+      "postconf",
+      ["-M", "smtp/inet=smtp inet n - n - - smtpd"],
+      { allowFail: true }
+    );
 
     await this.runSafeCommand(
       "mail.postfix_submission",
       "postconf",
       [
         "-M",
-        "submission/inet=submission inet n - y - - smtpd",
+        "submission/inet=submission inet n - n - - smtpd",
         "-P",
         "submission/inet/syslog_name=postfix/submission",
         "submission/inet/smtpd_tls_security_level=encrypt",
@@ -2011,7 +2079,7 @@ ${sniDovecotBlocks}
       "postconf",
       [
         "-M",
-        "smtps/inet=smtps inet n - y - - smtpd",
+        "smtps/inet=smtps inet n - n - - smtpd",
         "-P",
         "smtps/inet/syslog_name=postfix/smtps",
         "smtps/inet/smtpd_tls_wrappermode=yes",
@@ -2042,7 +2110,7 @@ ${sniDovecotBlocks}
     const opendkimConf = `# Managed by WPCloud
 Syslog yes
 UMask 007
-Socket inet:8891@localhost
+Socket inet:8891@127.0.0.1
 PidFile /run/opendkim/opendkim.pid
 TrustAnchorFile /usr/share/dns/root.key
 UserID opendkim

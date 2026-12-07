@@ -520,6 +520,44 @@ export async function listMaildirFolders(
   return folders;
 }
 
+function parseRfc2822Timestamp(raw?: string): number | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/\s*\([^)]*\)\s*/g, " ").trim();
+  if (!cleaned) return null;
+  const parsed = Date.parse(cleaned);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function parseReceivedHeaderTimestamp(receivedHeader?: string): number | null {
+  if (!receivedHeader) return null;
+  const semiIdx = receivedHeader.lastIndexOf(";");
+  if (semiIdx === -1) return null;
+  return parseRfc2822Timestamp(receivedHeader.slice(semiIdx + 1));
+}
+
+function resolveMessageTimestamp(
+  headers: Record<string, string>,
+  statMtimeMs: number,
+  folderId: string
+): number {
+  const maxSaneTs = Date.now() + 24 * 60 * 60 * 1000;
+  const clamp = (ts: number | null): number | null => {
+    if (ts === null) return null;
+    return ts > maxSaneTs ? statMtimeMs : ts;
+  };
+
+  const isOutgoingFolder = folderId === ".Sent" || folderId === ".Drafts";
+  if (!isOutgoingFolder) {
+    const receivedTs = clamp(parseReceivedHeaderTimestamp(headers["received"]));
+    if (receivedTs !== null) return receivedTs;
+  }
+
+  const dateTs = clamp(parseRfc2822Timestamp(headers["date"]));
+  if (dateTs !== null) return dateTs;
+
+  return statMtimeMs;
+}
+
 async function summarizeMaildirEntry(
   entry: { filePath: string; filename: string; isNewDir: boolean },
   folderId: string
@@ -527,16 +565,14 @@ async function summarizeMaildirEntry(
   try {
     const stat = await fs.stat(entry.filePath);
     const fh = await fs.open(entry.filePath, "r");
-    const buf = Buffer.alloc(Math.min(stat.size, 8192));
+    const buf = Buffer.alloc(Math.min(stat.size, 32768));
     await fh.read(buf, 0, buf.length, 0);
     await fh.close();
 
     const headerChunk = buf.toString("utf8");
     const { headerRaw } = splitHeaderAndBody(headerChunk);
     const headers = parseHeaders(headerRaw);
-    const dateStr = headers["date"] || stat.mtime.toUTCString();
-    const parsedTs = new Date(dateStr).getTime();
-    const timestamp = Number.isNaN(parsedTs) ? stat.mtimeMs : parsedTs;
+    const timestamp = resolveMessageTimestamp(headers, stat.mtimeMs, folderId || "INBOX");
     const flags = parseMaildirFlags(entry.filename, entry.isNewDir);
     const contentType = (headers["content-type"] || "").toLowerCase();
     const hasAttachments =
@@ -572,7 +608,12 @@ export async function listMaildirMessages(
     query?: string;
     unreadOnly?: boolean;
   }
-): Promise<{ total: number; messages: MaildirMessageSummary[] }> {
+): Promise<{
+  total: number;
+  messages: MaildirMessageSummary[];
+  hasMore: boolean;
+  nextOffset: number;
+}> {
   const summaries: MaildirMessageSummary[] = [];
   const q = (options?.query || "").trim().toLowerCase();
   const unreadOnly = Boolean(options?.unreadOnly);
@@ -613,13 +654,21 @@ export async function listMaildirMessages(
     }
   }
 
-  summaries.sort((a, b) => b.timestamp - a.timestamp);
+  // Strictly received descending order (newest first), with deterministic tie-breaker
+  summaries.sort((a, b) => {
+    if (b.timestamp !== a.timestamp) return b.timestamp - a.timestamp;
+    return b.id.localeCompare(a.id);
+  });
   const offset = Math.max(0, options?.offset ?? 0);
   const limit = Math.min(200, Math.max(1, options?.limit ?? 50));
+  const page = summaries.slice(offset, offset + limit);
+  const nextOffset = offset + page.length;
 
   return {
     total: summaries.length,
-    messages: summaries.slice(offset, offset + limit),
+    messages: page,
+    hasMore: nextOffset < summaries.length,
+    nextOffset,
   };
 }
 
@@ -763,9 +812,7 @@ export async function readMaildirMessage(
   const headers = parseHeaders(headerRaw);
   const extracted = extractMimeParts(raw);
 
-  const dateStr = headers["date"] || stat.mtime.toUTCString();
-  const parsedTs = new Date(dateStr).getTime();
-  const timestamp = Number.isNaN(parsedTs) ? stat.mtimeMs : parsedTs;
+  const timestamp = resolveMessageTimestamp(headers, stat.mtimeMs, folder || "INBOX");
   const sanitizedHtml = extracted.htmlBody
     ? inlineCidImages(sanitizeEmailHtml(extracted.htmlBody), extracted.attachments)
     : "";
