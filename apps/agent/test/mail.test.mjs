@@ -54,12 +54,13 @@ test("AgentEngine provisions Maildir mailbox, generates real 2048-bit RSA DKIM k
 
     const passwdText = await fs.readFile(path.join(tmpRoot, "mail", "users.passwd"), "utf8");
     assert.match(passwdText, /^info@example\.com:\{SSHA256\}/m);
-    assert.match(passwdText, /storage=2048M/);
+    assert.doesNotMatch(passwdText, /userdb_quota_rule=\*:storage=/);
     // Verify exact Dovecot passwd-file column alignment: user:pass:uid:gid:gecos:home:shell:extra
     const passwdCols = passwdText.trim().split(":");
+    assert.equal(passwdCols.length, 8);
     assert.equal(passwdCols[0], "info@example.com");
     assert.equal(passwdCols[5], mb.mailboxRoot);
-    assert.equal(passwdCols.slice(7).join(":"), "userdb_quota_rule=*:storage=2048M");
+    assert.equal(passwdCols[7], "");
 
     const okAuth = await engine.verifyMailboxCredentials(
       "info@example.com",
