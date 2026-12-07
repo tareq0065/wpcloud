@@ -2099,11 +2099,11 @@ ${sniDovecotBlocks}
 
     await this.syncMailTlsSni(false);
 
-    // Configure OpenDKIM
+    // Configure OpenDKIM (relaxed/relaxed canonicalization + SyslogSuccess for Gmail DKIM PASS)
     const trustedHostsPath = path.join(dkimDir, "TrustedHosts");
     const keyTablePath = path.join(dkimDir, "KeyTable");
     const signingTablePath = path.join(dkimDir, "SigningTable");
-    await fs.writeFile(trustedHostsPath, "127.0.0.1\nlocalhost\n", "utf8");
+    await fs.writeFile(trustedHostsPath, "127.0.0.1\n::1\nlocalhost\n", "utf8");
     try {
       await fs.access(keyTablePath);
     } catch {
@@ -2117,6 +2117,8 @@ ${sniDovecotBlocks}
 
     const opendkimConf = `# Managed by WPCloud
 Syslog yes
+SyslogSuccess yes
+LogWhy yes
 UMask 007
 Socket inet:8891@127.0.0.1
 PidFile /run/opendkim/opendkim.pid
@@ -2124,6 +2126,8 @@ TrustAnchorFile /usr/share/dns/root.key
 UserID opendkim
 Mode sv
 SubDomains no
+Canonicalization relaxed/relaxed
+OversignHeaders From
 AutoRestart yes
 AutoRestartRate 10/1M
 SignatureAlgorithm rsa-sha256
