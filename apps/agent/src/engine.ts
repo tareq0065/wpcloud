@@ -1616,10 +1616,10 @@ export class AgentEngine {
     } catch {
       passwdLines = [];
     }
-    // Dovecot passwd-file format: user:password:uid:gid:gecos:home:shell:extra_fields (4 colons before home)
-    passwdLines.push(
-      `${cleanEmail}:${dovecotHash}::::${mailboxRoot}::userdb_quota_rule=*:storage=${params.quotaMb}M`
-    );
+    // Dovecot passwd-file format: user:password:uid:gid:gecos:home:shell:extra_fields
+    // Never embed unescaped colons (like `userdb_quota_rule=*:storage=2048M`) in extra_fields;
+    // Dovecot splits on `:` and crashes LMTP with "Unknown setting: storage".
+    passwdLines.push(`${cleanEmail}:${dovecotHash}::::${mailboxRoot}::`);
     await fs.writeFile(passwdPath, passwdLines.join("\n") + "\n", {
       encoding: "utf8",
       mode: 0o640,
@@ -1924,16 +1924,21 @@ export class AgentEngine {
       }
     }
 
-    // Repair legacy 5-colon passwd-file entries (:::::/path -> ::::/path) so Dovecot LMTP userdb resolves home cleanly
+    // Repair legacy passwd-file entries:
+    // 1. Fix 5-colon shift (:::::/path -> ::::/path)
+    // 2. Strip broken `userdb_quota_rule=*:storage=...` whose `:` splits extra_fields and breaks Dovecot LMTP
     try {
       const existingPasswd = await fs.readFile(passwdPath, "utf8");
       const repairedPasswd = existingPasswd
         .split(/\r?\n/)
         .map((line) => {
-          const marker = `:::::${mailboxesDir}`;
-          return line.includes(marker)
-            ? line.replace(marker, `::::${mailboxesDir}`)
-            : line;
+          let next = line;
+          const fiveColonMarker = `:::::${mailboxesDir}`;
+          if (next.includes(fiveColonMarker)) {
+            next = next.replace(fiveColonMarker, `::::${mailboxesDir}`);
+          }
+          next = next.replace(/userdb_quota_rule=\*:storage=\d+[A-Za-z]?/g, "").trimEnd();
+          return next;
         })
         .join("\n");
       if (repairedPasswd !== existingPasswd) {
@@ -2144,6 +2149,7 @@ InternalHosts file:${trustedHostsPath}
     });
     await this.runSafeCommand("mail.restart_postfix", "systemctl", ["enable", "--now", "postfix"]);
     await this.runSafeCommand("mail.restart_postfix_reload", "systemctl", ["restart", "postfix"]);
+    await this.runSafeCommand("mail.flush_queue", "postqueue", ["-f"], { allowFail: true });
 
     return this.getMailStackStatus();
   }
