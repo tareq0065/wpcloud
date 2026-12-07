@@ -1744,3 +1744,213 @@ test("HTTP route validation blocks wp_cli flag injection and non-finite mailbox 
     assert.equal("users" in custSiteBody, false);
   });
 });
+
+test("/api/webmail supports drafts, flags, starred listing, move, delete, empty_folder, and enforces domain lock", async () => {
+  await withTestEnv(async () => {
+    const adminActor = { role: "admin", id: "admin", username: "admin" };
+    const alphaDom = await addMailDomain("alpha.example", adminActor);
+    await createMailbox(
+      {
+        domainId: alphaDom.id,
+        localPart: "info",
+        displayName: "Info",
+        password: "AlphaPassword123!",
+        quotaMb: 1024,
+      },
+      adminActor
+    );
+
+    const alphaToken = createWebmailToken({
+      email: "info@alpha.example",
+      domain: "alpha.example",
+      localPart: "info",
+      boundDomain: "alpha.example",
+    });
+    const wrongDomainToken = createWebmailToken({
+      email: "info@beta.example",
+      domain: "beta.example",
+      localPart: "info",
+      boundDomain: "beta.example",
+    });
+
+    // Cross-domain token must be rejected on all new actions
+    for (const actionPayload of [
+      { action: "save_draft", to: "x@example.org", subject: "Hack", html: "<p>Hi</p>" },
+      { action: "flags", folder: "INBOX", id: "fake", flagged: true },
+      { action: "move", folder: "INBOX", id: "fake", toFolder: ".Archive" },
+      { action: "delete", folder: "INBOX", id: "fake" },
+      { action: "empty_folder", folder: ".Trash" },
+    ]) {
+      const blocked = await webmailRoute.POST(
+        makeReq("/api/webmail", {
+          method: "POST",
+          surface: "webmail",
+          webmailDomain: "alpha.example",
+          cookies: { [WEBMAIL_COOKIE_NAME]: wrongDomainToken },
+          json: actionPayload,
+        })
+      );
+      assert.equal(blocked.status, 401);
+    }
+
+    // 1. Save draft via multipart/form-data with attachment
+    const draftForm = new FormData();
+    draftForm.append("action", "save_draft");
+    draftForm.append("to", "guest@example.org");
+    draftForm.append("cc", "team@alpha.example");
+    draftForm.append("subject", "Reservation Draft");
+    draftForm.append("html", "<p>Hello <b>Guest</b></p>");
+    draftForm.append(
+      "attachments",
+      new Blob(["Attachment payload"], { type: "text/plain" }),
+      "notes.txt"
+    );
+
+    const saveDraftRes = await webmailRoute.POST(
+      makeReq("/api/webmail", {
+        method: "POST",
+        surface: "webmail",
+        webmailDomain: "alpha.example",
+        cookies: { [WEBMAIL_COOKIE_NAME]: alphaToken },
+        formData: draftForm,
+      })
+    );
+    assert.equal(saveDraftRes.status, 200);
+    const saveDraftBody = await saveDraftRes.json();
+    assert.ok(saveDraftBody.draftId);
+
+    // 2. Update the draft in-place and confirm only 1 draft exists
+    const updateDraftRes = await webmailRoute.POST(
+      makeReq("/api/webmail", {
+        method: "POST",
+        surface: "webmail",
+        webmailDomain: "alpha.example",
+        cookies: { [WEBMAIL_COOKIE_NAME]: alphaToken },
+        json: {
+          action: "save_draft",
+          existingDraftId: saveDraftBody.draftId,
+          to: "guest@example.org",
+          subject: "Reservation Draft v2",
+          html: "<p>Updated body</p>",
+        },
+      })
+    );
+    assert.equal(updateDraftRes.status, 200);
+    const updatedDraftBody = await updateDraftRes.json();
+
+    const draftsListRes = await webmailRoute.GET(
+      makeReq("/api/webmail?action=messages&folder=.Drafts", {
+        surface: "webmail",
+        webmailDomain: "alpha.example",
+        cookies: { [WEBMAIL_COOKIE_NAME]: alphaToken },
+      })
+    );
+    assert.equal(draftsListRes.status, 200);
+    const draftsList = await draftsListRes.json();
+    assert.equal(draftsList.total, 1);
+    assert.equal(draftsList.messages[0].subject, "Reservation Draft v2");
+
+    // 3. Star the draft via `flags`, check starredCount + __STARRED__ virtual folder
+    const starRes = await webmailRoute.POST(
+      makeReq("/api/webmail", {
+        method: "POST",
+        surface: "webmail",
+        webmailDomain: "alpha.example",
+        cookies: { [WEBMAIL_COOKIE_NAME]: alphaToken },
+        json: {
+          action: "flags",
+          folder: ".Drafts",
+          id: updatedDraftBody.draftId,
+          flagged: true,
+        },
+      })
+    );
+    assert.equal(starRes.status, 200);
+    const starBody = await starRes.json();
+    assert.equal(starBody.updated.length, 1);
+    assert.equal(starBody.updated[0].flagged, true);
+    const starredId = starBody.updated[0].id;
+
+    const sessionRes = await webmailRoute.GET(
+      makeReq("/api/webmail?action=session", {
+        surface: "webmail",
+        webmailDomain: "alpha.example",
+        cookies: { [WEBMAIL_COOKIE_NAME]: alphaToken },
+      })
+    );
+    assert.equal(sessionRes.status, 200);
+    const sessionBody = await sessionRes.json();
+    assert.equal(sessionBody.starredCount, 1);
+
+    const starredFolderRes = await webmailRoute.GET(
+      makeReq("/api/webmail?action=messages&folder=__STARRED__", {
+        surface: "webmail",
+        webmailDomain: "alpha.example",
+        cookies: { [WEBMAIL_COOKIE_NAME]: alphaToken },
+      })
+    );
+    assert.equal(starredFolderRes.status, 200);
+    const starredFolder = await starredFolderRes.json();
+    assert.equal(starredFolder.total, 1);
+
+    // 4. Move to .Archive, delete to .Trash, reject empty INBOX, empty .Trash
+    const moveRes = await webmailRoute.POST(
+      makeReq("/api/webmail", {
+        method: "POST",
+        surface: "webmail",
+        webmailDomain: "alpha.example",
+        cookies: { [WEBMAIL_COOKIE_NAME]: alphaToken },
+        json: {
+          action: "move",
+          folder: ".Drafts",
+          id: starredId,
+          toFolder: ".Archive",
+        },
+      })
+    );
+    assert.equal(moveRes.status, 200);
+    const moveBody = await moveRes.json();
+    const archivedId = moveBody.moved[0].id;
+
+    const deleteRes = await webmailRoute.POST(
+      makeReq("/api/webmail", {
+        method: "POST",
+        surface: "webmail",
+        webmailDomain: "alpha.example",
+        cookies: { [WEBMAIL_COOKIE_NAME]: alphaToken },
+        json: {
+          action: "delete",
+          folder: ".Archive",
+          id: archivedId,
+        },
+      })
+    );
+    assert.equal(deleteRes.status, 200);
+    const deleteBody = await deleteRes.json();
+    assert.equal(deleteBody.trashedCount, 1);
+
+    const badEmptyRes = await webmailRoute.POST(
+      makeReq("/api/webmail", {
+        method: "POST",
+        surface: "webmail",
+        webmailDomain: "alpha.example",
+        cookies: { [WEBMAIL_COOKIE_NAME]: alphaToken },
+        json: { action: "empty_folder", folder: "INBOX" },
+      })
+    );
+    assert.equal(badEmptyRes.status, 400);
+
+    const emptyTrashRes = await webmailRoute.POST(
+      makeReq("/api/webmail", {
+        method: "POST",
+        surface: "webmail",
+        webmailDomain: "alpha.example",
+        cookies: { [WEBMAIL_COOKIE_NAME]: alphaToken },
+        json: { action: "empty_folder", folder: ".Trash" },
+      })
+    );
+    assert.equal(emptyTrashRes.status, 200);
+    const emptyTrashBody = await emptyTrashRes.json();
+    assert.equal(emptyTrashBody.deletedCount, 1);
+  });
+});

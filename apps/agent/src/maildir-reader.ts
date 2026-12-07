@@ -22,6 +22,8 @@ export interface MaildirMessageSummary {
   unread: boolean;
   flagged: boolean;
   replied: boolean;
+  draft: boolean;
+  hasAttachments?: boolean;
   sizeBytes: number;
 }
 
@@ -30,14 +32,39 @@ export interface MaildirAttachment {
   filename: string;
   contentType: string;
   sizeBytes: number;
+  contentId?: string;
 }
 
 export interface MaildirMessageDetail extends MaildirMessageSummary {
   cc: string;
+  bcc: string;
+  replyTo: string;
   messageId: string;
+  inReplyTo: string;
+  references: string;
   textBody: string;
   htmlBody: string;
   attachments: MaildirAttachment[];
+}
+
+export interface OutgoingAttachment {
+  filename: string;
+  contentType: string;
+  data: Buffer;
+}
+
+export interface ComposeMimeParams {
+  from: string;
+  to: string;
+  cc?: string;
+  bcc?: string;
+  subject: string;
+  text?: string;
+  html?: string;
+  inReplyTo?: string;
+  references?: string;
+  attachments?: OutgoingAttachment[];
+  includeBccHeader?: boolean;
 }
 
 function validateFolderId(folder: string): string {
@@ -49,10 +76,46 @@ function validateFolderId(folder: string): string {
 }
 
 function validateMailFilename(filename: string): string {
-  if (!filename || filename.includes("/") || filename.includes("\\") || filename.includes("..")) {
+  if (
+    !filename ||
+    filename.includes("/") ||
+    filename.includes("\\") ||
+    filename.includes("..")
+  ) {
     throw new Error("Invalid message identifier");
   }
   return filename;
+}
+
+async function matchOwnerFromRoot(
+  targetPath: string,
+  maildirRoot: string
+): Promise<void> {
+  try {
+    const stat = await fs.stat(maildirRoot);
+    if (typeof stat.uid === "number" && typeof stat.gid === "number") {
+      await fs.chown(targetPath, stat.uid, stat.gid);
+    }
+  } catch {
+    // Non-root / dry-run environments cannot chown; ignore gracefully
+  }
+}
+
+async function ensureMaildirFolder(
+  maildirRoot: string,
+  folder: string
+): Promise<string> {
+  const subdir = validateFolderId(folder);
+  const folderDir = subdir ? path.join(maildirRoot, subdir) : maildirRoot;
+  for (const sub of ["cur", "new", "tmp"] as const) {
+    const subPath = path.join(folderDir, sub);
+    await fs.mkdir(subPath, { recursive: true });
+    await matchOwnerFromRoot(subPath, maildirRoot);
+  }
+  if (subdir) {
+    await matchOwnerFromRoot(folderDir, maildirRoot);
+  }
+  return folderDir;
 }
 
 function decodeRfc2047(value: string): string {
@@ -64,9 +127,11 @@ function decodeRfc2047(value: string): string {
         if (encoding.toUpperCase() === "B") {
           buf = Buffer.from(text, "base64");
         } else {
-          const qp = text.replace(/_/g, " ").replace(/=([0-9A-Fa-f]{2})/g, (_h, hex: string) =>
-            String.fromCharCode(parseInt(hex, 16))
-          );
+          const qp = text
+            .replace(/_/g, " ")
+            .replace(/=([0-9A-Fa-f]{2})/g, (_h, hex: string) =>
+              String.fromCharCode(parseInt(hex, 16))
+            );
           buf = Buffer.from(qp, "latin1");
         }
         const norm = charset.toLowerCase();
@@ -79,6 +144,14 @@ function decodeRfc2047(value: string): string {
       }
     }
   );
+}
+
+function encodeRfc2047Header(value: string): string {
+  const clean = value.replace(/[\r\n]+/g, " ").trim();
+  if (/^[\x20-\x7E]*$/.test(clean)) {
+    return clean;
+  }
+  return `=?UTF-8?B?${Buffer.from(clean, "utf8").toString("base64")}?=`;
 }
 
 function parseHeaders(headerRaw: string): Record<string, string> {
@@ -118,7 +191,11 @@ function decodeQuotedPrintableBuffer(input: string): Buffer {
   const cleaned = input.replace(/=\r?\n/g, "");
   const bytes: number[] = [];
   for (let i = 0; i < cleaned.length; i++) {
-    if (cleaned[i] === "=" && i + 2 < cleaned.length && /^[0-9A-Fa-f]{2}$/.test(cleaned.slice(i + 1, i + 3))) {
+    if (
+      cleaned[i] === "=" &&
+      i + 2 < cleaned.length &&
+      /^[0-9A-Fa-f]{2}$/.test(cleaned.slice(i + 1, i + 3))
+    ) {
       bytes.push(parseInt(cleaned.slice(i + 1, i + 3), 16));
       i += 2;
     } else {
@@ -142,7 +219,11 @@ function decodeBodyBytes(bodyRaw: string, transferEncoding: string): Buffer {
 function decodeTextBuffer(buf: Buffer, contentType: string): string {
   const charsetMatch = contentType.match(/charset=["']?([^"';\s]+)/i);
   const charset = (charsetMatch?.[1] || "utf-8").toLowerCase();
-  if (charset.includes("iso-8859-1") || charset.includes("latin1") || charset.includes("windows-1252")) {
+  if (
+    charset.includes("iso-8859-1") ||
+    charset.includes("latin1") ||
+    charset.includes("windows-1252")
+  ) {
     return buf.toString("latin1");
   }
   return buf.toString("utf8");
@@ -160,12 +241,31 @@ export function sanitizeEmailHtml(html: string): string {
     .replace(/(href|src)\s*=\s*(["'])\s*javascript:[^"']*\2/gi, '$1="#"');
 }
 
+export function stripHtmlToPlainText(html: string): string {
+  return html
+    .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, "")
+    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|li|h[1-6]|blockquote|tr)>/gi, "\n")
+    .replace(/<li[^>]*>/gi, "• ")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 interface ExtractedMimeData {
   textBody: string;
   htmlBody: string;
   attachments: {
     filename: string;
     contentType: string;
+    contentId?: string;
     data: Buffer;
   }[];
 }
@@ -176,6 +276,7 @@ function extractMimeParts(rawPart: string): ExtractedMimeData {
   const contentType = headers["content-type"] || "text/plain; charset=utf-8";
   const transferEncoding = headers["content-transfer-encoding"] || "7bit";
   const disposition = headers["content-disposition"] || "";
+  const rawContentId = (headers["content-id"] || "").trim().replace(/^<|>$/g, "");
 
   const boundaryMatch = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
   if (boundaryMatch && contentType.toLowerCase().includes("multipart/")) {
@@ -202,10 +303,13 @@ function extractMimeParts(rawPart: string): ExtractedMimeData {
   const dispFilenameMatch =
     disposition.match(/filename\*?=(?:utf-8''|"?)([^";\r\n]+)/i) ||
     contentType.match(/name="?([^";\r\n]+)/i);
-  const filename = dispFilenameMatch ? decodeRfc2047(dispFilenameMatch[1].replace(/"$/g, "")) : "";
+  const filename = dispFilenameMatch
+    ? decodeRfc2047(dispFilenameMatch[1].replace(/"$/g, ""))
+    : "";
   const isAttachment =
     disposition.toLowerCase().includes("attachment") ||
-    (filename.length > 0 && mimeBase !== "text/plain" && mimeBase !== "text/html");
+    (filename.length > 0 && mimeBase !== "text/plain" && mimeBase !== "text/html") ||
+    (rawContentId.length > 0 && mimeBase.startsWith("image/"));
 
   const bytes = decodeBodyBytes(bodyRaw, transferEncoding);
 
@@ -215,8 +319,10 @@ function extractMimeParts(rawPart: string): ExtractedMimeData {
       htmlBody: "",
       attachments: [
         {
-          filename: filename || `attachment-${crypto.randomBytes(2).toString("hex")}`,
+          filename:
+            filename || `attachment-${crypto.randomBytes(2).toString("hex")}`,
           contentType: mimeBase || "application/octet-stream",
+          ...(rawContentId ? { contentId: rawContentId } : {}),
           data: bytes,
         },
       ],
@@ -246,13 +352,46 @@ function extractMimeParts(rawPart: string): ExtractedMimeData {
   };
 }
 
-function parseMaildirFlags(filename: string, isNewDir: boolean): {
+function inlineCidImages(
+  html: string,
+  attachments: ExtractedMimeData["attachments"]
+): string {
+  if (!html || attachments.length === 0) return html;
+  const cidMap = new Map<string, { contentType: string; data: Buffer }>();
+  for (const att of attachments) {
+    if (
+      att.contentId &&
+      /^image\/(?:png|jpe?g|gif|webp|bmp)$/i.test(att.contentType) &&
+      att.data.length <= 2 * 1024 * 1024
+    ) {
+      cidMap.set(att.contentId.toLowerCase(), {
+        contentType: att.contentType,
+        data: att.data,
+      });
+    }
+  }
+  if (cidMap.size === 0) return html;
+  return html.replace(
+    /src=(["'])cid:([^"']+)\1/gi,
+    (match, quote: string, cid: string) => {
+      const found = cidMap.get(cid.trim().toLowerCase());
+      if (!found) return match;
+      return `src=${quote}data:${found.contentType};base64,${found.data.toString("base64")}${quote}`;
+    }
+  );
+}
+
+function parseMaildirFlags(
+  filename: string,
+  isNewDir: boolean
+): {
   unread: boolean;
   flagged: boolean;
   replied: boolean;
+  draft: boolean;
 } {
   if (isNewDir) {
-    return { unread: true, flagged: false, replied: false };
+    return { unread: true, flagged: false, replied: false, draft: false };
   }
   const flagIdx = filename.lastIndexOf(":2,");
   const flagStr = flagIdx !== -1 ? filename.slice(flagIdx + 3) : "";
@@ -260,12 +399,61 @@ function parseMaildirFlags(filename: string, isNewDir: boolean): {
     unread: !flagStr.includes("S"),
     flagged: flagStr.includes("F"),
     replied: flagStr.includes("R"),
+    draft: flagStr.includes("D"),
   };
 }
 
-async function listFolderEntries(folderDir: string): Promise<
-  { filePath: string; filename: string; isNewDir: boolean }[]
-> {
+function buildMaildirFilenameWithFlags(
+  filename: string,
+  flags: { seen?: boolean; flagged?: boolean; replied?: boolean; draft?: boolean }
+): string {
+  const flagIdx = filename.lastIndexOf(":2,");
+  const base = flagIdx !== -1 ? filename.slice(0, flagIdx) : filename;
+  const existing = flagIdx !== -1 ? filename.slice(flagIdx + 3) : "";
+  const flagSet = new Set(existing.split("").filter(Boolean));
+
+  const applyFlag = (ch: string, val?: boolean) => {
+    if (val === true) flagSet.add(ch);
+    else if (val === false) flagSet.delete(ch);
+  };
+
+  applyFlag("D", flags.draft);
+  applyFlag("F", flags.flagged);
+  applyFlag("R", flags.replied);
+  applyFlag("S", flags.seen);
+
+  const sorted = Array.from(flagSet).sort().join("");
+  return `${base}:2,${sorted}`;
+}
+
+async function locateMaildirMessageFile(
+  maildirRoot: string,
+  folder: string,
+  filename: string
+): Promise<{
+  folderDir: string;
+  filePath: string;
+  isNewDir: boolean;
+  safeName: string;
+}> {
+  const subdir = validateFolderId(folder);
+  const safeName = validateMailFilename(filename);
+  const folderDir = subdir ? path.join(maildirRoot, subdir) : maildirRoot;
+
+  const curPath = path.join(folderDir, "cur", safeName);
+  try {
+    await fs.access(curPath);
+    return { folderDir, filePath: curPath, isNewDir: false, safeName };
+  } catch {
+    const newPath = path.join(folderDir, "new", safeName);
+    await fs.access(newPath);
+    return { folderDir, filePath: newPath, isNewDir: true, safeName };
+  }
+}
+
+async function listFolderEntries(
+  folderDir: string
+): Promise<{ filePath: string; filename: string; isNewDir: boolean }[]> {
   const entries: { filePath: string; filename: string; isNewDir: boolean }[] = [];
   for (const sub of ["cur", "new"] as const) {
     const dir = path.join(folderDir, sub);
@@ -296,14 +484,21 @@ export async function listMaildirFolders(
     id: "INBOX",
     label: "INBOX",
     totalCount: inboxEntries.length,
-    unreadCount: inboxEntries.filter((e) => parseMaildirFlags(e.filename, e.isNewDir).unread)
-      .length,
+    unreadCount: inboxEntries.filter(
+      (e) => parseMaildirFlags(e.filename, e.isNewDir).unread
+    ).length,
   });
 
   try {
     const dirItems = await fs.readdir(maildirRoot, { withFileTypes: true });
     const subdirs = dirItems
-      .filter((d) => d.isDirectory() && d.name.startsWith(".") && d.name !== "." && d.name !== "..")
+      .filter(
+        (d) =>
+          d.isDirectory() &&
+          d.name.startsWith(".") &&
+          d.name !== "." &&
+          d.name !== ".."
+      )
       .map((d) => d.name)
       .sort((a, b) => a.localeCompare(b));
 
@@ -313,8 +508,9 @@ export async function listMaildirFolders(
         id: sub,
         label: sub.slice(1).replace(/\./g, " / "),
         totalCount: entries.length,
-        unreadCount: entries.filter((e) => parseMaildirFlags(e.filename, e.isNewDir).unread)
-          .length,
+        unreadCount: entries.filter(
+          (e) => parseMaildirFlags(e.filename, e.isNewDir).unread
+        ).length,
       });
     }
   } catch {
@@ -324,54 +520,96 @@ export async function listMaildirFolders(
   return folders;
 }
 
+async function summarizeMaildirEntry(
+  entry: { filePath: string; filename: string; isNewDir: boolean },
+  folderId: string
+): Promise<MaildirMessageSummary | null> {
+  try {
+    const stat = await fs.stat(entry.filePath);
+    const fh = await fs.open(entry.filePath, "r");
+    const buf = Buffer.alloc(Math.min(stat.size, 8192));
+    await fh.read(buf, 0, buf.length, 0);
+    await fh.close();
+
+    const headerChunk = buf.toString("utf8");
+    const { headerRaw } = splitHeaderAndBody(headerChunk);
+    const headers = parseHeaders(headerRaw);
+    const dateStr = headers["date"] || stat.mtime.toUTCString();
+    const parsedTs = new Date(dateStr).getTime();
+    const timestamp = Number.isNaN(parsedTs) ? stat.mtimeMs : parsedTs;
+    const flags = parseMaildirFlags(entry.filename, entry.isNewDir);
+    const contentType = (headers["content-type"] || "").toLowerCase();
+    const hasAttachments =
+      contentType.includes("multipart/mixed") ||
+      /content-disposition:\s*attachment/i.test(headerChunk);
+
+    return {
+      id: entry.filename,
+      folder: folderId || "INBOX",
+      from: headers["from"] || "(Unknown sender)",
+      to: headers["to"] || "",
+      subject: headers["subject"] || "(No subject)",
+      date: new Date(timestamp).toISOString(),
+      timestamp,
+      unread: flags.unread,
+      flagged: flags.flagged,
+      replied: flags.replied,
+      draft: flags.draft || folderId === ".Drafts",
+      hasAttachments,
+      sizeBytes: stat.size,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export async function listMaildirMessages(
   maildirRoot: string,
   folder: string,
-  options?: { limit?: number; offset?: number; query?: string }
+  options?: {
+    limit?: number;
+    offset?: number;
+    query?: string;
+    unreadOnly?: boolean;
+  }
 ): Promise<{ total: number; messages: MaildirMessageSummary[] }> {
-  const subdir = validateFolderId(folder);
-  const folderDir = subdir ? path.join(maildirRoot, subdir) : maildirRoot;
-  const entries = await listFolderEntries(folderDir);
-
   const summaries: MaildirMessageSummary[] = [];
   const q = (options?.query || "").trim().toLowerCase();
+  const unreadOnly = Boolean(options?.unreadOnly);
 
-  for (const entry of entries) {
-    try {
-      const stat = await fs.stat(entry.filePath);
-      const fh = await fs.open(entry.filePath, "r");
-      const buf = Buffer.alloc(Math.min(stat.size, 8192));
-      await fh.read(buf, 0, buf.length, 0);
-      await fh.close();
+  if (folder === "__STARRED__") {
+    const allFolders = await listMaildirFolders(maildirRoot);
+    for (const f of allFolders) {
+      if (f.id === ".Trash" || f.id === ".Junk") continue;
+      const subdir = validateFolderId(f.id);
+      const folderDir = subdir ? path.join(maildirRoot, subdir) : maildirRoot;
+      const entries = await listFolderEntries(folderDir);
+      for (const entry of entries) {
+        if (!parseMaildirFlags(entry.filename, entry.isNewDir).flagged) continue;
+        const summary = await summarizeMaildirEntry(entry, f.id);
+        if (!summary) continue;
+        if (unreadOnly && !summary.unread) continue;
+        if (q) {
+          const hay = `${summary.from} ${summary.to} ${summary.subject}`.toLowerCase();
+          if (!hay.includes(q)) continue;
+        }
+        summaries.push(summary);
+      }
+    }
+  } else {
+    const subdir = validateFolderId(folder);
+    const folderDir = subdir ? path.join(maildirRoot, subdir) : maildirRoot;
+    const entries = await listFolderEntries(folderDir);
 
-      const { headerRaw } = splitHeaderAndBody(buf.toString("utf8"));
-      const headers = parseHeaders(headerRaw);
-      const dateStr = headers["date"] || stat.mtime.toUTCString();
-      const parsedTs = new Date(dateStr).getTime();
-      const timestamp = Number.isNaN(parsedTs) ? stat.mtimeMs : parsedTs;
-      const flags = parseMaildirFlags(entry.filename, entry.isNewDir);
-
-      const summary: MaildirMessageSummary = {
-        id: entry.filename,
-        folder: folder || "INBOX",
-        from: headers["from"] || "(Unknown sender)",
-        to: headers["to"] || "",
-        subject: headers["subject"] || "(No subject)",
-        date: new Date(timestamp).toISOString(),
-        timestamp,
-        unread: flags.unread,
-        flagged: flags.flagged,
-        replied: flags.replied,
-        sizeBytes: stat.size,
-      };
-
+    for (const entry of entries) {
+      const summary = await summarizeMaildirEntry(entry, folder || "INBOX");
+      if (!summary) continue;
+      if (unreadOnly && !summary.unread) continue;
       if (q) {
         const hay = `${summary.from} ${summary.to} ${summary.subject}`.toLowerCase();
         if (!hay.includes(q)) continue;
       }
       summaries.push(summary);
-    } catch {
-      // skip unreadable entry
     }
   }
 
@@ -385,29 +623,142 @@ export async function listMaildirMessages(
   };
 }
 
+export async function countStarredMaildirMessages(
+  maildirRoot: string
+): Promise<number> {
+  const allFolders = await listMaildirFolders(maildirRoot);
+  let count = 0;
+  for (const f of allFolders) {
+    if (f.id === ".Trash" || f.id === ".Junk") continue;
+    const subdir = validateFolderId(f.id);
+    const folderDir = subdir ? path.join(maildirRoot, subdir) : maildirRoot;
+    const entries = await listFolderEntries(folderDir);
+    for (const e of entries) {
+      if (parseMaildirFlags(e.filename, e.isNewDir).flagged) count++;
+    }
+  }
+  return count;
+}
+
+export async function updateMaildirFlags(
+  maildirRoot: string,
+  folder: string,
+  filename: string,
+  flags: { seen?: boolean; flagged?: boolean; replied?: boolean; draft?: boolean }
+): Promise<{ id: string; unread: boolean; flagged: boolean; replied: boolean; draft: boolean }> {
+  const located = await locateMaildirMessageFile(maildirRoot, folder, filename);
+  const curDir = path.join(located.folderDir, "cur");
+  await fs.mkdir(curDir, { recursive: true });
+
+  const newFilename = buildMaildirFilenameWithFlags(located.safeName, flags);
+  const destPath = path.join(curDir, newFilename);
+
+  if (located.filePath !== destPath) {
+    await fs.rename(located.filePath, destPath);
+    await matchOwnerFromRoot(destPath, maildirRoot);
+  }
+
+  const parsed = parseMaildirFlags(newFilename, false);
+  return {
+    id: newFilename,
+    unread: parsed.unread,
+    flagged: parsed.flagged,
+    replied: parsed.replied,
+    draft: parsed.draft,
+  };
+}
+
+export async function moveMaildirMessage(
+  maildirRoot: string,
+  fromFolder: string,
+  filename: string,
+  toFolder: string
+): Promise<{ id: string; folder: string }> {
+  const located = await locateMaildirMessageFile(maildirRoot, fromFolder, filename);
+  const targetDir = await ensureMaildirFolder(maildirRoot, toFolder);
+  const destCur = path.join(targetDir, "cur");
+  const normalizedName = located.isNewDir
+    ? buildMaildirFilenameWithFlags(located.safeName, {})
+    : located.safeName;
+
+  let destName = normalizedName;
+  let destPath = path.join(destCur, destName);
+  if (located.filePath === destPath) {
+    return { id: destName, folder: toFolder || "INBOX" };
+  }
+
+  try {
+    await fs.access(destPath);
+    const flagIdx = normalizedName.lastIndexOf(":2,");
+    const suffix = flagIdx !== -1 ? normalizedName.slice(flagIdx) : ":2,";
+    const base = flagIdx !== -1 ? normalizedName.slice(0, flagIdx) : normalizedName;
+    destName = `${base}.${crypto.randomBytes(2).toString("hex")}${suffix}`;
+    destPath = path.join(destCur, destName);
+  } catch {
+    // destination free
+  }
+
+  await fs.rename(located.filePath, destPath);
+  await matchOwnerFromRoot(destPath, maildirRoot);
+  return { id: destName, folder: toFolder || "INBOX" };
+}
+
+export async function deleteMaildirMessage(
+  maildirRoot: string,
+  folder: string,
+  filename: string,
+  permanent = false
+): Promise<{ deletedPermanently: boolean; movedToFolder?: string; id?: string }> {
+  const isTrash = folder === ".Trash";
+  if (permanent || isTrash) {
+    const located = await locateMaildirMessageFile(maildirRoot, folder, filename);
+    await fs.rm(located.filePath, { force: true });
+    return { deletedPermanently: true };
+  }
+  const moved = await moveMaildirMessage(maildirRoot, folder, filename, ".Trash");
+  return { deletedPermanently: false, movedToFolder: moved.folder, id: moved.id };
+}
+
+export async function emptyMaildirFolder(
+  maildirRoot: string,
+  folder: string
+): Promise<{ removedCount: number }> {
+  if (folder !== ".Trash" && folder !== ".Junk") {
+    throw new Error("Only Trash and Junk folders can be emptied in bulk.");
+  }
+  const subdir = validateFolderId(folder);
+  const folderDir = path.join(maildirRoot, subdir);
+  const entries = await listFolderEntries(folderDir);
+  let removedCount = 0;
+  for (const e of entries) {
+    await fs.rm(e.filePath, { force: true });
+    removedCount++;
+  }
+  return { removedCount };
+}
+
 export async function readMaildirMessage(
   maildirRoot: string,
   folder: string,
-  filename: string
+  filename: string,
+  options?: { markRead?: boolean }
 ): Promise<{
   detail: MaildirMessageDetail;
   attachmentPayloads: { filename: string; contentType: string; data: Buffer }[];
 }> {
-  const subdir = validateFolderId(folder);
-  const safeName = validateMailFilename(filename);
-  const folderDir = subdir ? path.join(maildirRoot, subdir) : maildirRoot;
+  let located = await locateMaildirMessageFile(maildirRoot, folder, filename);
+  let flags = parseMaildirFlags(located.safeName, located.isNewDir);
 
-  let filePath = path.join(folderDir, "cur", safeName);
-  let isNewDir = false;
-  try {
-    await fs.access(filePath);
-  } catch {
-    filePath = path.join(folderDir, "new", safeName);
-    isNewDir = true;
+  if (options?.markRead && flags.unread) {
+    const updated = await updateMaildirFlags(maildirRoot, folder, located.safeName, {
+      seen: true,
+    });
+    located = await locateMaildirMessageFile(maildirRoot, folder, updated.id);
+    flags = parseMaildirFlags(located.safeName, located.isNewDir);
   }
 
-  const stat = await fs.stat(filePath);
-  const raw = await fs.readFile(filePath, "utf8");
+  const stat = await fs.stat(located.filePath);
+  const raw = await fs.readFile(located.filePath, "utf8");
   const { headerRaw } = splitHeaderAndBody(raw);
   const headers = parseHeaders(headerRaw);
   const extracted = extractMimeParts(raw);
@@ -415,48 +766,246 @@ export async function readMaildirMessage(
   const dateStr = headers["date"] || stat.mtime.toUTCString();
   const parsedTs = new Date(dateStr).getTime();
   const timestamp = Number.isNaN(parsedTs) ? stat.mtimeMs : parsedTs;
-  const flags = parseMaildirFlags(safeName, isNewDir);
+  const sanitizedHtml = extracted.htmlBody
+    ? inlineCidImages(sanitizeEmailHtml(extracted.htmlBody), extracted.attachments)
+    : "";
 
   return {
     detail: {
-      id: safeName,
+      id: located.safeName,
       folder: folder || "INBOX",
       from: headers["from"] || "(Unknown sender)",
       to: headers["to"] || "",
       cc: headers["cc"] || "",
+      bcc: headers["bcc"] || "",
+      replyTo: headers["reply-to"] || "",
       messageId: headers["message-id"] || "",
+      inReplyTo: headers["in-reply-to"] || "",
+      references: headers["references"] || "",
       subject: headers["subject"] || "(No subject)",
       date: new Date(timestamp).toISOString(),
       timestamp,
       unread: flags.unread,
       flagged: flags.flagged,
       replied: flags.replied,
+      draft: flags.draft || folder === ".Drafts",
+      hasAttachments: extracted.attachments.length > 0,
       sizeBytes: stat.size,
       textBody: extracted.textBody,
-      htmlBody: extracted.htmlBody ? sanitizeEmailHtml(extracted.htmlBody) : "",
+      htmlBody: sanitizedHtml,
       attachments: extracted.attachments.map((att, index) => ({
         index,
         filename: att.filename,
         contentType: att.contentType,
         sizeBytes: att.data.length,
+        ...(att.contentId ? { contentId: att.contentId } : {}),
       })),
     },
     attachmentPayloads: extracted.attachments,
   };
 }
 
+function wrapBase64Lines(buf: Buffer): string {
+  const b64 = buf.toString("base64");
+  const chunks: string[] = [];
+  for (let i = 0; i < b64.length; i += 76) {
+    chunks.push(b64.slice(i, i + 76));
+  }
+  return chunks.join("\r\n");
+}
+
+export function extractEmailAddresses(headerVal?: string): string[] {
+  if (!headerVal) return [];
+  const results: string[] = [];
+  const seen = new Set<string>();
+  for (const part of headerVal.split(/[;,]/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const angleMatch = trimmed.match(/<([^<>\s]+@[^<>\s]+)>/);
+    const candidate = (angleMatch ? angleMatch[1] : trimmed)
+      .replace(/["'<>]/g, "")
+      .trim()
+      .toLowerCase();
+    if (
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate) &&
+      !seen.has(candidate)
+    ) {
+      seen.add(candidate);
+      results.push(candidate);
+    }
+  }
+  return results;
+}
+
+export function buildRfc822Message(params: ComposeMimeParams): {
+  rawMessage: string;
+  messageId: string;
+  recipients: string[];
+} {
+  const cleanFrom = params.from.replace(/[\r\n]/g, "").trim();
+  const cleanTo = (params.to || "").replace(/[\r\n]/g, "").trim();
+  const cleanCc = (params.cc || "").replace(/[\r\n]/g, "").trim();
+  const cleanBcc = (params.bcc || "").replace(/[\r\n]/g, "").trim();
+  const cleanSubject = (params.subject || "").replace(/[\r\n]+/g, " ").trim();
+  const domain = cleanFrom.split("@")[1] || "localhost";
+  const messageId = `<${crypto.randomUUID()}@${domain}>`;
+  const nowStr = new Date().toUTCString();
+
+  const htmlClean = params.html ? sanitizeEmailHtml(params.html) : "";
+  const plainText =
+    params.text && params.text.trim().length > 0
+      ? params.text
+      : htmlClean
+        ? stripHtmlToPlainText(htmlClean)
+        : "";
+  const attachments = params.attachments || [];
+
+  const headerLines = [
+    `From: ${cleanFrom}`,
+    ...(cleanTo ? [`To: ${cleanTo}`] : []),
+    ...(cleanCc ? [`Cc: ${cleanCc}`] : []),
+    ...(params.includeBccHeader && cleanBcc ? [`Bcc: ${cleanBcc}`] : []),
+    `Subject: ${encodeRfc2047Header(cleanSubject)}`,
+    `Date: ${nowStr}`,
+    `Message-ID: ${messageId}`,
+    ...(params.inReplyTo
+      ? [`In-Reply-To: ${params.inReplyTo.replace(/[\r\n]/g, "").trim()}`]
+      : []),
+    ...(params.references
+      ? [`References: ${params.references.replace(/[\r\n]/g, " ").trim()}`]
+      : []),
+    `MIME-Version: 1.0`,
+  ];
+
+  const recipients = Array.from(
+    new Set([
+      ...extractEmailAddresses(cleanTo),
+      ...extractEmailAddresses(cleanCc),
+      ...extractEmailAddresses(cleanBcc),
+    ])
+  );
+
+  const buildAltBody = (): { contentTypeHeader: string; body: string } => {
+    if (!htmlClean) {
+      return {
+        contentTypeHeader:
+          "Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64",
+        body: wrapBase64Lines(Buffer.from(plainText, "utf8")),
+      };
+    }
+    const altBoundary = `----=_WPCloudAlt_${crypto.randomBytes(8).toString("hex")}`;
+    const body = [
+      `--${altBoundary}`,
+      `Content-Type: text/plain; charset=UTF-8`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      wrapBase64Lines(Buffer.from(plainText, "utf8")),
+      `--${altBoundary}`,
+      `Content-Type: text/html; charset=UTF-8`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      wrapBase64Lines(Buffer.from(htmlClean, "utf8")),
+      `--${altBoundary}--`,
+      ``,
+    ].join("\r\n");
+    return {
+      contentTypeHeader: `Content-Type: multipart/alternative; boundary="${altBoundary}"`,
+      body,
+    };
+  };
+
+  const alt = buildAltBody();
+
+  if (attachments.length === 0) {
+    const rawMessage = [...headerLines, alt.contentTypeHeader, ``, alt.body, ``].join(
+      "\r\n"
+    );
+    return { rawMessage, messageId, recipients };
+  }
+
+  const mixedBoundary = `----=_WPCloudMix_${crypto.randomBytes(8).toString("hex")}`;
+  const mixedParts = [
+    `--${mixedBoundary}`,
+    alt.contentTypeHeader,
+    ``,
+    alt.body,
+  ];
+
+  for (const att of attachments) {
+    const safeName = att.filename.replace(/["\\\r\n]/g, "_") || "attachment";
+    const safeMime = (att.contentType || "application/octet-stream").replace(
+      /[\r\n;]/g,
+      ""
+    );
+    mixedParts.push(
+      `--${mixedBoundary}`,
+      `Content-Type: ${safeMime}; name="${safeName}"`,
+      `Content-Disposition: attachment; filename="${safeName}"`,
+      `Content-Transfer-Encoding: base64`,
+      ``,
+      wrapBase64Lines(att.data)
+    );
+  }
+  mixedParts.push(`--${mixedBoundary}--`, ``);
+
+  const rawMessage = [
+    ...headerLines,
+    `Content-Type: multipart/mixed; boundary="${mixedBoundary}"`,
+    ``,
+    ...mixedParts,
+  ].join("\r\n");
+
+  return { rawMessage, messageId, recipients };
+}
+
 export async function appendSentToMaildir(
   maildirRoot: string,
   rawRfc822: string
-): Promise<void> {
-  const sentCur = path.join(maildirRoot, ".Sent", "cur");
-  await fs.mkdir(sentCur, { recursive: true });
+): Promise<string> {
+  const sentDir = await ensureMaildirFolder(maildirRoot, ".Sent");
+  const sentCur = path.join(sentDir, "cur");
   const filename = `${Math.floor(Date.now() / 1000)}.${crypto.randomBytes(4).toString("hex")}.wpcloud:2,S`;
-  await fs.writeFile(path.join(sentCur, filename), rawRfc822, "utf8");
+  const target = path.join(sentCur, filename);
+  await fs.writeFile(target, rawRfc822, "utf8");
+  await matchOwnerFromRoot(target, maildirRoot);
+  return filename;
+}
+
+export async function saveMaildirDraft(
+  maildirRoot: string,
+  params: ComposeMimeParams & { existingDraftId?: string }
+): Promise<{ draftId: string }> {
+  const draftsDir = await ensureMaildirFolder(maildirRoot, ".Drafts");
+  const draftsCur = path.join(draftsDir, "cur");
+
+  if (params.existingDraftId) {
+    try {
+      const old = await locateMaildirMessageFile(
+        maildirRoot,
+        ".Drafts",
+        params.existingDraftId
+      );
+      await fs.rm(old.filePath, { force: true });
+    } catch {
+      // Previous draft already deleted or moved; write fresh draft
+    }
+  }
+
+  const { rawMessage } = buildRfc822Message({
+    ...params,
+    includeBccHeader: true,
+  });
+
+  const filename = `${Math.floor(Date.now() / 1000)}.${crypto.randomBytes(4).toString("hex")}.wpcloud:2,DS`;
+  const target = path.join(draftsCur, filename);
+  await fs.writeFile(target, rawMessage, "utf8");
+  await matchOwnerFromRoot(target, maildirRoot);
+  return { draftId: filename };
 }
 
 /**
  * Lightweight RFC 5321 SMTP client over Node net/tls (STARTTLS + SSL + AUTH PLAIN/LOGIN).
+ * Supports plain text + HTML multipart/alternative, Cc/Bcc, threading headers, and file attachments.
  */
 export async function sendSmtpMessage(params: {
   host: string;
@@ -466,38 +1015,46 @@ export async function sendSmtpMessage(params: {
   password?: string;
   from: string;
   to: string;
+  cc?: string;
+  bcc?: string;
   subject: string;
-  text: string;
-}): Promise<{ rawMessage: string }> {
+  text?: string;
+  html?: string;
+  inReplyTo?: string;
+  references?: string;
+  attachments?: OutgoingAttachment[];
+}): Promise<{ rawMessage: string; messageId: string }> {
   const cleanFrom = params.from.replace(/[\r\n]/g, "").trim();
-  const cleanTo = params.to.replace(/[\r\n]/g, "").trim();
-  const cleanSubject = params.subject.replace(/[\r\n]/g, " ").trim();
   const domain = cleanFrom.split("@")[1] || "localhost";
-  const msgId = `<${crypto.randomUUID()}@${domain}>`;
-  const nowStr = new Date().toUTCString();
 
-  const rawMessage = [
-    `From: ${cleanFrom}`,
-    `To: ${cleanTo}`,
-    `Subject: ${cleanSubject}`,
-    `Date: ${nowStr}`,
-    `Message-ID: ${msgId}`,
-    `MIME-Version: 1.0`,
-    `Content-Type: text/plain; charset=UTF-8`,
-    ``,
-    params.text.replace(/\r?\n/g, "\r\n"),
-    ``,
-  ].join("\r\n");
+  const { rawMessage, messageId, recipients } = buildRfc822Message({
+    from: cleanFrom,
+    to: params.to,
+    cc: params.cc,
+    bcc: params.bcc,
+    subject: params.subject,
+    text: params.text,
+    html: params.html,
+    inReplyTo: params.inReplyTo,
+    references: params.references,
+    attachments: params.attachments,
+    includeBccHeader: false,
+  });
+
+  if (recipients.length === 0) {
+    throw new Error("At least one valid recipient email address is required.");
+  }
 
   const useImplicitTls = params.secure ?? params.port === 465;
 
   let socket: net.Socket | tls.TLSSocket = await new Promise((resolve, reject) => {
     const s = useImplicitTls
-      ? tls.connect({ host: params.host, port: params.port, servername: params.host }, () =>
-          resolve(s)
+      ? tls.connect(
+          { host: params.host, port: params.port, servername: params.host },
+          () => resolve(s)
         )
       : net.connect({ host: params.host, port: params.port }, () => resolve(s));
-    s.setTimeout(20_000);
+    s.setTimeout(25_000);
     s.on("error", reject);
   });
 
@@ -513,7 +1070,10 @@ export async function sendSmtpMessage(params: {
             const consumed = lines.slice(0, i + 1).join("\r\n") + "\r\n";
             buf = buf.slice(consumed.length);
             cleanup();
-            resolve({ code: Number(line.slice(0, 3)), text: lines.slice(0, i + 1).join("\n") });
+            resolve({
+              code: Number(line.slice(0, 3)),
+              text: lines.slice(0, i + 1).join("\n"),
+            });
             return;
           }
         }
@@ -554,7 +1114,8 @@ export async function sendSmtpMessage(params: {
           {
             socket,
             servername: params.host,
-            rejectUnauthorized: params.host !== "127.0.0.1" && params.host !== "localhost",
+            rejectUnauthorized:
+              params.host !== "127.0.0.1" && params.host !== "localhost",
           },
           () => resolve(tlsSock)
         );
@@ -565,14 +1126,17 @@ export async function sendSmtpMessage(params: {
     }
 
     if (params.username && params.password) {
-      const authPlain = Buffer.from(`\0${params.username}\0${params.password}`, "utf8").toString(
-        "base64"
-      );
+      const authPlain = Buffer.from(
+        `\0${params.username}\0${params.password}`,
+        "utf8"
+      ).toString("base64");
       await sendCmd(`AUTH PLAIN ${authPlain}`, [235]);
     }
 
     await sendCmd(`MAIL FROM:<${cleanFrom}>`, [250]);
-    await sendCmd(`RCPT TO:<${cleanTo}>`, [250, 251]);
+    for (const rcpt of recipients) {
+      await sendCmd(`RCPT TO:<${rcpt}>`, [250, 251]);
+    }
     await sendCmd("DATA", [354]);
     const dotStuffed = rawMessage.replace(/^\./gm, "..");
     socket.write(`${dotStuffed}\r\n.\r\n`);
@@ -581,9 +1145,8 @@ export async function sendSmtpMessage(params: {
       throw new Error(`SMTP DATA rejected (${dataResp.code}): ${dataResp.text}`);
     }
     await sendCmd("QUIT", [221]);
-    return { rawMessage };
+    return { rawMessage, messageId };
   } finally {
     socket.destroy();
   }
 }
-
