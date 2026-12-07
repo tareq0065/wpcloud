@@ -9,6 +9,7 @@ import {
   listMaildirMessages,
   moveMaildirMessage,
   readMaildirMessage,
+  readMaildirThread,
   saveMaildirDraft,
   sendSmtpMessage,
   updateMaildirFlags,
@@ -243,6 +244,22 @@ export async function GET(req: NextRequest) {
         markRead,
       });
       return NextResponse.json({ message: detail });
+    }
+
+    if (action === "thread") {
+      const folder = req.nextUrl.searchParams.get("folder") || "INBOX";
+      const id = req.nextUrl.searchParams.get("id") || "";
+      const markRead = req.nextUrl.searchParams.get("markRead") !== "0";
+      const { anchor, messages } = await readMaildirThread(
+        maildirRoot,
+        folder,
+        id,
+        {
+          markRead,
+          selfEmail: session.email,
+        }
+      );
+      return NextResponse.json({ message: anchor, thread: messages });
     }
 
     if (action === "attachment") {
@@ -488,7 +505,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      const { rawMessage } = await sendSmtpMessage({
+      const { rawMessage, messageId } = await sendSmtpMessage({
         host: smtpHost,
         port: smtpPort,
         username: smtpUser,
@@ -505,15 +522,17 @@ export async function POST(req: NextRequest) {
         attachments,
       });
 
-      await appendSentToMaildir(maildirRoot, rawMessage);
+      const sentId = await appendSentToMaildir(maildirRoot, rawMessage);
 
       // Mark the original email as Replied (R flag) when replying
+      let updatedReplyId = replyId;
       if (replyFolder && replyId) {
         try {
-          await updateMaildirFlags(maildirRoot, replyFolder, replyId, {
+          const updated = await updateMaildirFlags(maildirRoot, replyFolder, replyId, {
             replied: true,
             seen: true,
           });
+          updatedReplyId = updated.id;
         } catch {
           // Original message may have been moved; non-fatal
         }
@@ -528,7 +547,12 @@ export async function POST(req: NextRequest) {
         }
       }
 
-      return NextResponse.json({ ok: true });
+      return NextResponse.json({
+        ok: true,
+        sentId,
+        messageId,
+        updatedReplyId: updatedReplyId || undefined,
+      });
     }
 
     if (action === "save_draft") {

@@ -27,6 +27,7 @@ export {
   listMaildirMessages,
   moveMaildirMessage,
   readMaildirMessage,
+  readMaildirThread,
   sanitizeEmailHtml,
   saveMaildirDraft,
   sendSmtpMessage,

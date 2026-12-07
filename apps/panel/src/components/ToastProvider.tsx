@@ -32,7 +32,13 @@ export function useToast(): ToastContextValue {
   return useContext(ToastContext);
 }
 
-export function ToastProvider({ children }: { children: React.ReactNode }) {
+export function ToastProvider({
+  children,
+  position = "bottom-right",
+}: {
+  children: React.ReactNode;
+  position?: "bottom-right" | "bottom-left";
+}) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const nextIdRef = useRef(1);
   const timersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(
@@ -94,7 +100,9 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       <div
         role="region"
         aria-label="Notifications"
-        className="pointer-events-none fixed bottom-4 right-4 z-50 flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2"
+        className={`pointer-events-none fixed bottom-4 z-50 flex w-[calc(100%-2rem)] max-w-sm flex-col gap-2 ${
+          position === "bottom-left" ? "left-4" : "right-4"
+        }`}
       >
         {toasts.map((toast) => {
           const isError = toast.tone === "error";

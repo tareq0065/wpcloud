@@ -6,6 +6,7 @@ import path from "node:path";
 import net from "node:net";
 import {
   AgentEngine,
+  appendSentToMaildir,
   buildRfc822Message,
   countStarredMaildirMessages,
   decodeImapUtf7,
@@ -16,7 +17,9 @@ import {
   listMaildirMessages,
   moveMaildirMessage,
   readMaildirMessage,
+  readMaildirThread,
   saveMaildirDraft,
+  sendSmtpMessage,
   syncImapToMaildir,
   updateMaildirFlags,
 } from "../dist/index.js";
@@ -515,6 +518,137 @@ test("listMaildirMessages sorts strictly in received descending order and pagina
     );
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("sendSmtpMessage delivers replies over loopback SMTP and readMaildirThread groups Gmail-style conversation", async () => {
+  const receivedCommands = [];
+  let receivedData = "";
+
+  const smtpServer = net.createServer((socket) => {
+    socket.write("220 mock-postfix.local ESMTP Postfix\r\n");
+    let inData = false;
+    let buf = "";
+
+    socket.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      if (inData) {
+        const endIdx = buf.indexOf("\r\n.\r\n");
+        if (endIdx !== -1) {
+          receivedData = buf.slice(0, endIdx);
+          buf = buf.slice(endIdx + 5);
+          inData = false;
+          socket.write("250 2.0.0 Ok: queued as MOCK12345\r\n");
+        }
+        return;
+      }
+
+      while (buf.includes("\r\n")) {
+        const idx = buf.indexOf("\r\n");
+        const line = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        receivedCommands.push(line);
+
+        if (line.startsWith("EHLO ")) {
+          socket.write("250-mock-postfix.local\r\n250-STARTTLS\r\n250 OK\r\n");
+        } else if (line.startsWith("MAIL FROM:") || line.startsWith("RCPT TO:")) {
+          socket.write("250 2.1.0 Ok\r\n");
+        } else if (line === "DATA") {
+          inData = true;
+          socket.write("354 End data with <CR><LF>.<CR><LF>\r\n");
+          break;
+        } else if (line === "QUIT") {
+          socket.write("221 2.0.0 Bye\r\n");
+          socket.end();
+        } else {
+          socket.write("502 Unknown command\r\n");
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => smtpServer.listen(0, "127.0.0.1", resolve));
+  const addr = smtpServer.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "wpcloud-thread-test-"));
+  try {
+    const engine = new AgentEngine({ wpcloudRoot: tmpRoot, dryRun: true });
+    const mb = await engine.provisionMailboxAccount({
+      domain: "example.com",
+      localPart: "info",
+      email: "info@example.com",
+      password: "ThreadPassword123!",
+      quotaMb: 1024,
+    });
+
+    // Original incoming email in INBOX
+    const origId = "1732200001.M1P1.host:2,S";
+    await fs.writeFile(
+      path.join(mb.maildirRoot, "cur", origId),
+      [
+        "Received: from mail.sender.test by mail.example.com; Wed, 18 Nov 2026 10:00:00 +0000",
+        "From: Guest <guest@example.org>",
+        "To: info@example.com",
+        "Subject: Room Reservation Inquiry",
+        "Message-ID: <orig-100@example.org>",
+        "Date: Wed, 18 Nov 2026 10:00:00 +0000",
+        "",
+        "Do you have a deluxe room available?",
+      ].join("\r\n"),
+      "utf8"
+    );
+
+    // Unrelated email in INBOX (must NOT appear in thread)
+    await fs.writeFile(
+      path.join(mb.maildirRoot, "cur", "1732200002.M2P1.host:2,S"),
+      [
+        "From: Billing <billing@example.net>",
+        "To: info@example.com",
+        "Subject: Monthly Invoice",
+        "Message-ID: <inv-999@example.net>",
+        "Date: Wed, 18 Nov 2026 11:00:00 +0000",
+        "",
+        "Invoice attached.",
+      ].join("\r\n"),
+      "utf8"
+    );
+
+    // Send a reply via sendSmtpMessage (skips loopback STARTTLS cleanly!)
+    const sent = await sendSmtpMessage({
+      host: "127.0.0.1",
+      port,
+      from: "info@example.com",
+      to: "guest@example.org",
+      subject: "Re: Room Reservation Inquiry",
+      html: "<p>Yes, we have availability!</p>",
+      inReplyTo: "<orig-100@example.org>",
+      references: "<orig-100@example.org>",
+    });
+
+    assert.ok(receivedCommands.includes("MAIL FROM:<info@example.com>"));
+    assert.ok(receivedCommands.includes("RCPT TO:<guest@example.org>"));
+    assert.ok(!receivedCommands.includes("STARTTLS"));
+    assert.match(receivedData, /In-Reply-To: <orig-100@example\.org>/);
+
+    // Save reply to .Sent, just like /api/webmail does
+    await appendSentToMaildir(mb.maildirRoot, sent.rawMessage);
+
+    // Load Gmail-style conversation thread from the original INBOX message
+    const thread = await readMaildirThread(mb.maildirRoot, "INBOX", origId, {
+      markRead: false,
+      selfEmail: "info@example.com",
+    });
+
+    assert.equal(thread.messages.length, 2);
+    assert.equal(thread.messages[0].folder, "INBOX");
+    assert.equal(thread.messages[0].subject, "Room Reservation Inquiry");
+    assert.equal(thread.messages[1].folder, ".Sent");
+    assert.equal(thread.messages[1].subject, "Re: Room Reservation Inquiry");
+    assert.ok(thread.messages[1].timestamp >= thread.messages[0].timestamp);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+    smtpServer.close();
   }
 });
 
