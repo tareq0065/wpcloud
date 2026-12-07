@@ -80,6 +80,12 @@ export function middleware(req: NextRequest) {
   if (decision.action === "rewrite" && decision.target) {
     const rewriteUrl = req.nextUrl.clone();
     rewriteUrl.pathname = decision.target;
+    // Behind Nginx TLS termination (X-Forwarded-Proto: https -> http://127.0.0.1:<port>),
+    // Next.js sets req.nextUrl.protocol = "https:". Leaving "https:" causes NextResponse.rewrite
+    // to attempt an HTTPS proxy back to our plain-HTTP loopback server (EPROTO / 500).
+    if (surfaceHeader && rewriteUrl.protocol === "https:") {
+      rewriteUrl.protocol = "http:";
+    }
     return NextResponse.rewrite(rewriteUrl, {
       request: { headers: requestHeaders },
     });
