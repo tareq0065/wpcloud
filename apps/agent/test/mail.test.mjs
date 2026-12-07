@@ -6,12 +6,19 @@ import path from "node:path";
 import net from "node:net";
 import {
   AgentEngine,
+  buildRfc822Message,
+  countStarredMaildirMessages,
   decodeImapUtf7,
+  deleteMaildirMessage,
+  emptyMaildirFolder,
   folderToMaildirSubdir,
   listMaildirFolders,
   listMaildirMessages,
+  moveMaildirMessage,
   readMaildirMessage,
+  saveMaildirDraft,
   syncImapToMaildir,
+  updateMaildirFlags,
 } from "../dist/index.js";
 
 test("decodeImapUtf7 and folderToMaildirSubdir map standard and custom folders safely", () => {
@@ -222,6 +229,180 @@ test("syncImapToMaildir downloads all folders, attachments, and flags with dedup
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
     server.close();
+  }
+});
+
+test("Maildir actions support rich MIME, CID inline images, drafts, flags, move, trash, and empty folder", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "wpcloud-mail-actions-"));
+  try {
+    const engine = new AgentEngine({ wpcloudRoot: tmpRoot, dryRun: true });
+    const mb = await engine.provisionMailboxAccount({
+      domain: "example.com",
+      localPart: "desk",
+      email: "desk@example.com",
+      password: "DeskPassword123!",
+      quotaMb: 1024,
+    });
+
+    // 1. Verify MIME builder (UTF-8 subject, HTML + plain, attachments, Bcc visibility)
+    const outgoing = buildRfc822Message({
+      from: "desk@example.com",
+      to: "guest@example.org",
+      cc: "team@example.com",
+      bcc: "secret@example.com",
+      subject: "Booking Confirmed — Suite #4",
+      html: "<p>Hello <strong>Guest</strong></p>",
+      inReplyTo: "<orig-1@example.org>",
+      references: "<orig-1@example.org>",
+      attachments: [
+        {
+          filename: "voucher.txt",
+          contentType: "text/plain",
+          data: Buffer.from("Voucher OK", "utf8"),
+        },
+      ],
+      includeBccHeader: false,
+    });
+    assert.match(outgoing.rawMessage, /Content-Type: multipart\/mixed/i);
+    assert.match(outgoing.rawMessage, /Content-Type: multipart\/alternative/i);
+    assert.match(outgoing.rawMessage, /In-Reply-To: <orig-1@example\.org>/);
+    assert.doesNotMatch(outgoing.rawMessage, /^Bcc:/m);
+    assert.match(outgoing.rawMessage, /filename="voucher\.txt"/);
+
+    // 2. Write an unread message with an inline CID image into INBOX/new
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+      "base64"
+    );
+    const cidEml = [
+      "From: Sender <sender@example.org>",
+      "To: desk@example.com",
+      "Subject: Inline Signature Logo",
+      "Message-ID: <cid-test@example.org>",
+      "Date: Fri, 21 Nov 2026 15:00:00 +0000",
+      "MIME-Version: 1.0",
+      'Content-Type: multipart/related; boundary="CIDBOUND"',
+      "",
+      "--CIDBOUND",
+      "Content-Type: text/html; charset=utf-8",
+      "",
+      '<p>Signature below:</p><img src="cid:siglogo@example.org" />',
+      "--CIDBOUND",
+      'Content-Type: image/png; name="logo.png"',
+      "Content-ID: <siglogo@example.org>",
+      "Content-Transfer-Encoding: base64",
+      "",
+      tinyPng.toString("base64"),
+      "--CIDBOUND--",
+      "",
+    ].join("\r\n");
+
+    const rawFilename = "1732201200.M100P1.host";
+    await fs.writeFile(
+      path.join(mb.maildirRoot, "new", rawFilename),
+      cidEml,
+      "utf8"
+    );
+
+    const unreadList = await listMaildirMessages(mb.maildirRoot, "INBOX", {
+      unreadOnly: true,
+    });
+    assert.equal(unreadList.total, 1);
+    assert.equal(unreadList.messages[0].unread, true);
+    assert.equal(unreadList.messages[0].hasAttachments, false);
+
+    // Reading with markRead=true moves/renames to cur/:2,S and resolves cid: to data:image/png
+    const readRes = await readMaildirMessage(
+      mb.maildirRoot,
+      "INBOX",
+      rawFilename,
+      { markRead: true }
+    );
+    assert.equal(readRes.detail.unread, false);
+    assert.match(readRes.detail.id, /:2,.*S/);
+    assert.match(
+      readRes.detail.htmlBody,
+      /data:image\/png;base64,iVBORw0KGgo/
+    );
+
+    // 3. Star + Replied flag updates & virtual __STARRED__ folder
+    const starred = await updateMaildirFlags(
+      mb.maildirRoot,
+      "INBOX",
+      readRes.detail.id,
+      { flagged: true, replied: true }
+    );
+    assert.equal(starred.flagged, true);
+    assert.equal(starred.replied, true);
+    assert.equal(await countStarredMaildirMessages(mb.maildirRoot), 1);
+
+    const starredList = await listMaildirMessages(mb.maildirRoot, "__STARRED__");
+    assert.equal(starredList.total, 1);
+    assert.equal(starredList.messages[0].id, starred.id);
+
+    // 4. Move to Archive, then delete to Trash, then empty Trash
+    const archived = await moveMaildirMessage(
+      mb.maildirRoot,
+      "INBOX",
+      starred.id,
+      ".Archive"
+    );
+    assert.equal(archived.folder, ".Archive");
+    assert.equal((await listMaildirMessages(mb.maildirRoot, "INBOX")).total, 0);
+    assert.equal(
+      (await listMaildirMessages(mb.maildirRoot, ".Archive")).total,
+      1
+    );
+
+    const trashed = await deleteMaildirMessage(
+      mb.maildirRoot,
+      ".Archive",
+      archived.id,
+      false
+    );
+    assert.equal(trashed.deletedPermanently, false);
+    assert.equal(trashed.movedToFolder, ".Trash");
+    assert.equal((await listMaildirMessages(mb.maildirRoot, ".Trash")).total, 1);
+
+    await assert.rejects(() => emptyMaildirFolder(mb.maildirRoot, "INBOX"));
+    const emptied = await emptyMaildirFolder(mb.maildirRoot, ".Trash");
+    assert.equal(emptied.removedCount, 1);
+    assert.equal((await listMaildirMessages(mb.maildirRoot, ".Trash")).total, 0);
+
+    // 5. Draft save & update replaces previous draft file cleanly
+    const firstDraft = await saveMaildirDraft(mb.maildirRoot, {
+      from: "desk@example.com",
+      to: "client@example.org",
+      bcc: "audit@example.com",
+      subject: "Draft v1",
+      html: "<p>Initial draft</p>",
+    });
+    const draftsAfter1 = await listMaildirMessages(mb.maildirRoot, ".Drafts");
+    assert.equal(draftsAfter1.total, 1);
+    assert.equal(draftsAfter1.messages[0].draft, true);
+
+    const secondDraft = await saveMaildirDraft(mb.maildirRoot, {
+      from: "desk@example.com",
+      to: "client@example.org",
+      bcc: "audit@example.com",
+      subject: "Draft v2",
+      html: "<p>Updated draft</p>",
+      existingDraftId: firstDraft.draftId,
+    });
+    const draftsAfter2 = await listMaildirMessages(mb.maildirRoot, ".Drafts");
+    assert.equal(draftsAfter2.total, 1);
+    assert.equal(draftsAfter2.messages[0].subject, "Draft v2");
+
+    const draftDetail = await readMaildirMessage(
+      mb.maildirRoot,
+      ".Drafts",
+      secondDraft.draftId,
+      { markRead: false }
+    );
+    assert.equal(draftDetail.detail.bcc, "audit@example.com");
+    assert.match(draftDetail.detail.htmlBody, /Updated draft/);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
 

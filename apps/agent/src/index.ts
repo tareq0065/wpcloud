@@ -18,17 +18,28 @@ export type {
 } from "./imap-backup.js";
 export {
   appendSentToMaildir,
+  buildRfc822Message,
+  countStarredMaildirMessages,
+  deleteMaildirMessage,
+  emptyMaildirFolder,
+  extractEmailAddresses,
   listMaildirFolders,
   listMaildirMessages,
+  moveMaildirMessage,
   readMaildirMessage,
   sanitizeEmailHtml,
+  saveMaildirDraft,
   sendSmtpMessage,
+  stripHtmlToPlainText,
+  updateMaildirFlags,
 } from "./maildir-reader.js";
 export type {
+  ComposeMimeParams,
   MaildirAttachment,
   MaildirFolderSummary,
   MaildirMessageDetail,
   MaildirMessageSummary,
+  OutgoingAttachment,
 } from "./maildir-reader.js";
 
 const SOCKET_PATH =
