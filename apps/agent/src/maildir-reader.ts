@@ -852,6 +852,200 @@ export async function readMaildirMessage(
   };
 }
 
+function extractMessageIdTokens(raw?: string): string[] {
+  if (!raw) return [];
+  const matches = raw.match(/<[^<>\s]+>/g);
+  if (!matches) return [];
+  return Array.from(new Set(matches.map((m) => m.trim().toLowerCase())));
+}
+
+function normalizeThreadSubject(subject?: string): string {
+  if (!subject) return "";
+  let s = subject.trim().toLowerCase();
+  while (/^(?:re|fwd?|aw|sv)\s*(?:\[\d+\])?:\s*/i.test(s)) {
+    s = s.replace(/^(?:re|fwd?|aw|sv)\s*(?:\[\d+\])?:\s*/i, "").trim();
+  }
+  s = s.replace(/\s+/g, " ");
+  if (!s || s === "(no subject)") return "";
+  return s;
+}
+
+/**
+ * Loads a Gmail-style conversation thread for the given message, pulling related
+ * replies across INBOX, .Sent, .Archive, and the message's own folder.
+ * Returns messages sorted chronologically (oldest -> newest).
+ */
+export async function readMaildirThread(
+  maildirRoot: string,
+  folder: string,
+  filename: string,
+  options?: { markRead?: boolean; selfEmail?: string }
+): Promise<{
+  anchor: MaildirMessageDetail;
+  messages: MaildirMessageDetail[];
+}> {
+  const { detail: anchor } = await readMaildirMessage(
+    maildirRoot,
+    folder,
+    filename,
+    { markRead: options?.markRead }
+  );
+
+  const anchorFolder = folder || "INBOX";
+  const selfLower = (options?.selfEmail || "").trim().toLowerCase();
+
+  // Folders to search for conversation siblings
+  const candidateFolders = Array.from(
+    new Set(
+      anchorFolder === ".Trash" || anchorFolder === ".Junk" || anchorFolder === ".Drafts"
+        ? [anchorFolder]
+        : [anchorFolder, "INBOX", ".Sent", ".Archive"]
+    )
+  );
+
+  type HeaderMeta = {
+    folder: string;
+    id: string;
+    msgIds: string[];
+    normSubject: string;
+    participants: string[];
+    timestamp: number;
+  };
+
+  const scanned: HeaderMeta[] = [];
+  for (const candFolder of candidateFolders) {
+    let entries: { filePath: string; filename: string; isNewDir: boolean }[];
+    try {
+      const subdir = validateFolderId(candFolder);
+      const folderDir = subdir ? path.join(maildirRoot, subdir) : maildirRoot;
+      entries = await listFolderEntries(folderDir);
+    } catch {
+      continue;
+    }
+
+    for (const entry of entries) {
+      try {
+        const stat = await fs.stat(entry.filePath);
+        const fh = await fs.open(entry.filePath, "r");
+        const buf = Buffer.alloc(Math.min(stat.size, 32768));
+        await fh.read(buf, 0, buf.length, 0);
+        await fh.close();
+        const { headerRaw } = splitHeaderAndBody(buf.toString("utf8"));
+        const headers = parseHeaders(headerRaw);
+        const msgIds = Array.from(
+          new Set([
+            ...extractMessageIdTokens(headers["message-id"]),
+            ...extractMessageIdTokens(headers["in-reply-to"]),
+            ...extractMessageIdTokens(headers["references"]),
+          ])
+        );
+        const participants = Array.from(
+          new Set([
+            ...extractEmailAddresses(headers["from"]),
+            ...extractEmailAddresses(headers["to"]),
+            ...extractEmailAddresses(headers["cc"]),
+          ])
+        );
+        scanned.push({
+          folder: candFolder,
+          id: entry.filename,
+          msgIds,
+          normSubject: normalizeThreadSubject(headers["subject"]),
+          participants,
+          timestamp: resolveMessageTimestamp(headers, stat.mtimeMs, candFolder),
+        });
+      } catch {
+        // skip unreadable entry
+      }
+    }
+  }
+
+  // Build transitive closure of Message-IDs connected to the anchor
+  const threadIdSet = new Set<string>([
+    ...extractMessageIdTokens(anchor.messageId),
+    ...extractMessageIdTokens(anchor.inReplyTo),
+    ...extractMessageIdTokens(anchor.references),
+  ]);
+
+  let grew = true;
+  for (let pass = 0; pass < 4 && grew; pass++) {
+    grew = false;
+    for (const item of scanned) {
+      if (item.msgIds.some((tok) => threadIdSet.has(tok))) {
+        for (const tok of item.msgIds) {
+          if (!threadIdSet.has(tok)) {
+            threadIdSet.add(tok);
+            grew = true;
+          }
+        }
+      }
+    }
+  }
+
+  const anchorNormSubj = normalizeThreadSubject(anchor.subject);
+  const anchorCounterparts = new Set(
+    [
+      ...extractEmailAddresses(anchor.from),
+      ...extractEmailAddresses(anchor.to),
+      ...extractEmailAddresses(anchor.cc),
+    ].filter((addr) => addr && addr !== selfLower)
+  );
+
+  const matched: HeaderMeta[] = [];
+  for (const item of scanned) {
+    if (item.folder === anchorFolder && item.id === anchor.id) continue;
+    const idOverlap = item.msgIds.some((tok) => threadIdSet.has(tok));
+    const subjectOverlap =
+      !idOverlap &&
+      anchorNormSubj.length >= 3 &&
+      item.normSubject === anchorNormSubj &&
+      (anchorCounterparts.size === 0 ||
+        item.participants.some((p) => anchorCounterparts.has(p)));
+
+    if (idOverlap || subjectOverlap) {
+      matched.push(item);
+    }
+  }
+
+  // Cap thread size to 50 most recent siblings to keep responses fast
+  matched.sort((a, b) => a.timestamp - b.timestamp);
+  const limited = matched.slice(-49);
+
+  const threadMessages: MaildirMessageDetail[] = [anchor];
+  const seenKeys = new Set<string>([`${anchor.folder}:${anchor.id}`]);
+  const seenMessageIds = new Set<string>(
+    extractMessageIdTokens(anchor.messageId)
+  );
+
+  for (const item of limited) {
+    const key = `${item.folder}:${item.id}`;
+    if (seenKeys.has(key)) continue;
+    try {
+      const { detail } = await readMaildirMessage(
+        maildirRoot,
+        item.folder,
+        item.id,
+        { markRead: false }
+      );
+      const mid = extractMessageIdTokens(detail.messageId)[0];
+      if (mid && seenMessageIds.has(mid)) continue;
+      seenKeys.add(key);
+      if (mid) seenMessageIds.add(mid);
+      threadMessages.push(detail);
+    } catch {
+      // skip vanished file
+    }
+  }
+
+  // Gmail order: chronological ascending (oldest message at top, latest reply at bottom)
+  threadMessages.sort((a, b) => {
+    if (a.timestamp !== b.timestamp) return a.timestamp - b.timestamp;
+    return a.id.localeCompare(b.id);
+  });
+
+  return { anchor, messages: threadMessages };
+}
+
 function wrapBase64Lines(buf: Buffer): string {
   const b64 = buf.toString("base64");
   const chunks: string[] = [];
@@ -1092,50 +1286,86 @@ export async function sendSmtpMessage(params: {
     throw new Error("At least one valid recipient email address is required.");
   }
 
+  const isLoopback =
+    params.host === "127.0.0.1" ||
+    params.host === "localhost" ||
+    params.host === "::1";
+  const isIpHost = net.isIP(params.host) !== 0;
   const useImplicitTls = params.secure ?? params.port === 465;
 
   let socket: net.Socket | tls.TLSSocket = await new Promise((resolve, reject) => {
     const s = useImplicitTls
       ? tls.connect(
-          { host: params.host, port: params.port, servername: params.host },
+          {
+            host: params.host,
+            port: params.port,
+            ...(isIpHost ? {} : { servername: params.host }),
+            rejectUnauthorized: !isLoopback,
+          },
           () => resolve(s)
         )
       : net.connect({ host: params.host, port: params.port }, () => resolve(s));
     s.setTimeout(25_000);
     s.on("error", reject);
+    s.on("timeout", () => {
+      s.destroy(new Error(`SMTP connection timed out (${params.host}:${params.port})`));
+    });
   });
 
   let buf = "";
-  const readResp = (): Promise<{ code: number; text: string }> =>
-    new Promise((resolve, reject) => {
+  const parseBufferedResp = (): { code: number; text: string } | null => {
+    const lines = buf.split("\r\n");
+    for (let i = 0; i < lines.length - 1; i++) {
+      const line = lines[i];
+      if (/^\d{3} /.test(line)) {
+        const consumed = lines.slice(0, i + 1).join("\r\n") + "\r\n";
+        buf = buf.slice(consumed.length);
+        return {
+          code: Number(line.slice(0, 3)),
+          text: lines.slice(0, i + 1).join("\n"),
+        };
+      }
+    }
+    return null;
+  };
+
+  const readResp = (): Promise<{ code: number; text: string }> => {
+    const immediate = parseBufferedResp();
+    if (immediate) return Promise.resolve(immediate);
+
+    return new Promise((resolve, reject) => {
       const onData = (chunk: Buffer) => {
         buf += chunk.toString("utf8");
-        const lines = buf.split("\r\n");
-        for (let i = 0; i < lines.length - 1; i++) {
-          const line = lines[i];
-          if (/^\d{3} /.test(line)) {
-            const consumed = lines.slice(0, i + 1).join("\r\n") + "\r\n";
-            buf = buf.slice(consumed.length);
-            cleanup();
-            resolve({
-              code: Number(line.slice(0, 3)),
-              text: lines.slice(0, i + 1).join("\n"),
-            });
-            return;
-          }
+        const parsed = parseBufferedResp();
+        if (parsed) {
+          cleanup();
+          resolve(parsed);
         }
       };
       const onErr = (err: Error) => {
         cleanup();
         reject(err);
       };
+      const onClose = () => {
+        cleanup();
+        reject(new Error("SMTP server closed connection unexpectedly."));
+      };
+      const onTimeout = () => {
+        cleanup();
+        reject(new Error("SMTP response timed out."));
+      };
       const cleanup = () => {
         socket.off("data", onData);
         socket.off("error", onErr);
+        socket.off("close", onClose);
+        socket.off("timeout", onTimeout);
       };
       socket.on("data", onData);
       socket.on("error", onErr);
+      socket.on("close", onClose);
+      socket.on("timeout", onTimeout);
     });
+  };
 
   const sendCmd = async (cmd: string, expectedCodes: number[]) => {
     socket.write(`${cmd}\r\n`);
@@ -1154,18 +1384,19 @@ export async function sendSmtpMessage(params: {
 
     let ehlo = await sendCmd(`EHLO ${domain}`, [250]);
 
-    if (!useImplicitTls && ehlo.text.toUpperCase().includes("STARTTLS")) {
+    // Use STARTTLS for remote relays; skip unnecessary STARTTLS over trusted loopback (127.0.0.1:25)
+    if (!useImplicitTls && !isLoopback && ehlo.text.toUpperCase().includes("STARTTLS")) {
       await sendCmd("STARTTLS", [220]);
       socket = await new Promise<tls.TLSSocket>((resolve, reject) => {
         const tlsSock = tls.connect(
           {
             socket,
-            servername: params.host,
-            rejectUnauthorized:
-              params.host !== "127.0.0.1" && params.host !== "localhost",
+            ...(isIpHost ? {} : { servername: params.host }),
+            rejectUnauthorized: true,
           },
           () => resolve(tlsSock)
         );
+        tlsSock.setTimeout(25_000);
         tlsSock.on("error", reject);
       });
       buf = "";
@@ -1173,11 +1404,18 @@ export async function sendSmtpMessage(params: {
     }
 
     if (params.username && params.password) {
-      const authPlain = Buffer.from(
-        `\0${params.username}\0${params.password}`,
-        "utf8"
-      ).toString("base64");
-      await sendCmd(`AUTH PLAIN ${authPlain}`, [235]);
+      const upperEhlo = ehlo.text.toUpperCase();
+      if (upperEhlo.includes("LOGIN") && !upperEhlo.includes("PLAIN")) {
+        await sendCmd("AUTH LOGIN", [334]);
+        await sendCmd(Buffer.from(params.username, "utf8").toString("base64"), [334]);
+        await sendCmd(Buffer.from(params.password, "utf8").toString("base64"), [235]);
+      } else {
+        const authPlain = Buffer.from(
+          `\0${params.username}\0${params.password}`,
+          "utf8"
+        ).toString("base64");
+        await sendCmd(`AUTH PLAIN ${authPlain}`, [235]);
+      }
     }
 
     await sendCmd(`MAIL FROM:<${cleanFrom}>`, [250]);
@@ -1185,7 +1423,8 @@ export async function sendSmtpMessage(params: {
       await sendCmd(`RCPT TO:<${rcpt}>`, [250, 251]);
     }
     await sendCmd("DATA", [354]);
-    const dotStuffed = rawMessage.replace(/^\./gm, "..");
+    const normalizedCrlf = rawMessage.replace(/\r?\n/g, "\r\n");
+    const dotStuffed = normalizedCrlf.replace(/^\./gm, "..");
     socket.write(`${dotStuffed}\r\n.\r\n`);
     const dataResp = await readResp();
     if (dataResp.code !== 250) {

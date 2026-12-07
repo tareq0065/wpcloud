@@ -14,6 +14,8 @@ import {
   ArrowLeft,
   Check,
   CheckSquare,
+  ChevronDown,
+  ChevronUp,
   Download,
   Eye,
   EyeOff,
@@ -40,7 +42,6 @@ import {
   Square,
   Star,
   Trash2,
-  X,
 } from "lucide-react";
 import type {
   MaildirFolderSummary,
@@ -52,6 +53,7 @@ import {
   type ComposeDraftState,
 } from "@/components/WebmailComposer";
 import { InfiniteScrollSentinel } from "@/components/InfiniteScrollSentinel";
+import { ToastProvider, useToast } from "@/components/ToastProvider";
 
 const STARRED_FOLDER_ID = "__STARRED__";
 const PAGE_SIZE = 40;
@@ -240,6 +242,25 @@ function folderIcon(id: string) {
   }
 }
 
+function getMessageSnippet(msg: MaildirMessageDetail): string {
+  const raw =
+    msg.textBody ||
+    msg.htmlBody
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/&nbsp;/gi, " ")
+      .replace(/&amp;/gi, "&")
+      .replace(/&lt;/gi, "<")
+      .replace(/&gt;/gi, ">")
+      .replace(/&quot;/gi, '"');
+  const compact = raw.replace(/\s+/g, " ").trim();
+  return compact.length > 120 ? `${compact.slice(0, 120)}…` : compact || "(No preview)";
+}
+
+function threadMessageKey(msg: { folder: string; id: string }): string {
+  return `${msg.folder}:${msg.id}`;
+}
+
 function folderDisplayName(id: string, folders: MaildirFolderSummary[]): string {
   if (id === STARRED_FOLDER_ID) return "Starred";
   if (id === "INBOX") return "Inbox";
@@ -284,35 +305,32 @@ function WebmailContent() {
   const fetchSeqRef = useRef(0);
   const nextOffsetRef = useRef(0);
 
-  // Reading pane state
+  // Reading pane & Gmail-style conversation thread state
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedDetail, setSelectedDetail] =
     useState<MaildirMessageDetail | null>(null);
+  const [threadMessages, setThreadMessages] = useState<MaildirMessageDetail[]>(
+    []
+  );
+  const [expandedThreadKeys, setExpandedThreadKeys] = useState<Set<string>>(
+    new Set()
+  );
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [inlineComposer, setInlineComposer] =
     useState<ComposeDraftState | null>(null);
   const [floatingComposer, setFloatingComposer] =
     useState<ComposeDraftState | null>(null);
   const inlineComposerAnchorRef = useRef<HTMLDivElement | null>(null);
+  const threadBottomRef = useRef<HTMLDivElement | null>(null);
 
-  // Status banner
-  const [banner, setBanner] = useState<{
-    text: string;
-    tone: "success" | "error";
-  } | null>(null);
-
+  // Floating toast notifications (no layout shift)
+  const { notify } = useToast();
   const showBanner = useCallback(
-    (text: string, tone: "success" | "error" = "success") => {
-      setBanner({ text, tone });
+    (text: string, tone: "success" | "error" | "info" = "success") => {
+      notify(text, tone);
     },
-    []
+    [notify]
   );
-
-  useEffect(() => {
-    if (!banner || banner.tone === "error") return;
-    const t = setTimeout(() => setBanner(null), 4500);
-    return () => clearTimeout(t);
-  }, [banner]);
 
   const buildWebmailUrl = useCallback(
     (paramsObj: Record<string, string>) => {
@@ -614,6 +632,7 @@ function WebmailContent() {
     setAuthenticated(false);
     setSelectedId(null);
     setSelectedDetail(null);
+      setThreadMessages([]);
     setInlineComposer(null);
     setFloatingComposer(null);
     setMessages([]);
@@ -658,7 +677,14 @@ function WebmailContent() {
     detail: MaildirMessageDetail,
     mode: "reply" | "reply_all" | "forward"
   ) {
-    const senderAddr = extractEmailAddress(detail.replyTo || detail.from);
+    const myEmail = email.toLowerCase();
+    const rawSender = extractEmailAddress(detail.replyTo || detail.from);
+    // If replying to our own sent message in a thread, address the recipient instead of ourselves
+    const senderAddr =
+      rawSender === myEmail
+        ? extractAllEmailAddresses(detail.to).find((a) => a !== myEmail) ||
+          rawSender
+        : rawSender;
     let to = "";
     let cc = "";
 
@@ -666,7 +692,6 @@ function WebmailContent() {
       to = senderAddr;
     } else if (mode === "reply_all") {
       to = senderAddr;
-      const myEmail = email.toLowerCase();
       const others = [
         ...extractAllEmailAddresses(detail.to),
         ...extractAllEmailAddresses(detail.cc),
@@ -684,6 +709,9 @@ function WebmailContent() {
       .join(" ")
       .trim();
 
+    // Anchor replyFolder/replyId on the thread's selected mailbox item when available
+    const replyTarget = selectedDetail || detail;
+
     setInlineComposer({
       key: `${mode}-${detail.id}-${Date.now()}`,
       mode,
@@ -695,8 +723,8 @@ function WebmailContent() {
       text,
       inReplyTo: mode === "forward" ? undefined : detail.messageId || undefined,
       references: mode === "forward" ? undefined : refs || undefined,
-      replyFolder: mode === "forward" ? undefined : detail.folder,
-      replyId: mode === "forward" ? undefined : detail.id,
+      replyFolder: mode === "forward" ? undefined : replyTarget.folder,
+      replyId: mode === "forward" ? undefined : replyTarget.id,
     });
 
     setTimeout(() => {
@@ -707,6 +735,56 @@ function WebmailContent() {
     }, 60);
   }
 
+  async function refreshOpenThread(
+    folder: string,
+    id: string,
+    expandLatestOnly = false
+  ) {
+    try {
+      const res = await fetch(
+        buildWebmailUrl({
+          action: "thread",
+          folder,
+          id,
+          markRead: "0",
+        })
+      );
+      if (res.status === 401) {
+        setAuthenticated(false);
+        return;
+      }
+      const data = await res.json();
+      if (res.ok && data.message) {
+        const anchor = data.message as MaildirMessageDetail;
+        const thread = (
+          Array.isArray(data.thread) && data.thread.length > 0
+            ? data.thread
+            : [anchor]
+        ) as MaildirMessageDetail[];
+        setSelectedId(anchor.id);
+        setSelectedDetail(anchor);
+        setThreadMessages(thread);
+
+        const latest = thread[thread.length - 1];
+        setExpandedThreadKeys((prev) => {
+          const next = expandLatestOnly ? new Set<string>() : new Set(prev);
+          next.add(threadMessageKey(anchor));
+          if (latest) next.add(threadMessageKey(latest));
+          return next;
+        });
+
+        setTimeout(() => {
+          threadBottomRef.current?.scrollIntoView({
+            behavior: "smooth",
+            block: "end",
+          });
+        }, 80);
+      }
+    } catch {
+      // ignore transient reload errors
+    }
+  }
+
   async function openMessage(msg: MaildirMessageSummary) {
     setSelectedId(msg.id);
     setInlineComposer(null);
@@ -715,7 +793,7 @@ function WebmailContent() {
     try {
       const res = await fetch(
         buildWebmailUrl({
-          action: "message",
+          action: "thread",
           folder: msg.folder,
           id: msg.id,
           markRead: isDraft ? "0" : "1",
@@ -728,8 +806,20 @@ function WebmailContent() {
       const data = await res.json();
       if (res.ok && data.message) {
         const detail = data.message as MaildirMessageDetail;
+        const thread = (
+          Array.isArray(data.thread) && data.thread.length > 0
+            ? data.thread
+            : [detail]
+        ) as MaildirMessageDetail[];
         setSelectedId(detail.id);
         setSelectedDetail(detail);
+        setThreadMessages(thread);
+
+        // Gmail-style defaults: collapse earlier replies, expand clicked + latest message
+        const initialExpanded = new Set<string>([threadMessageKey(detail)]);
+        const latest = thread[thread.length - 1];
+        if (latest) initialExpanded.add(threadMessageKey(latest));
+        setExpandedThreadKeys(initialExpanded);
 
         // Maildir marks-as-read by renaming the file (id changes); sync list & selection
         setMessages((prev) =>
@@ -896,6 +986,7 @@ function WebmailContent() {
       ) {
         setSelectedId(null);
         setSelectedDetail(null);
+      setThreadMessages([]);
         setInlineComposer(null);
       }
       showBanner(
@@ -945,6 +1036,7 @@ function WebmailContent() {
       ) {
         setSelectedId(null);
         setSelectedDetail(null);
+      setThreadMessages([]);
         setInlineComposer(null);
       }
       const permCount = Number(data.permanentlyDeletedCount || 0);
@@ -979,6 +1071,7 @@ function WebmailContent() {
       setSelectedIds(new Set());
       setSelectedId(null);
       setSelectedDetail(null);
+      setThreadMessages([]);
       setInlineComposer(null);
       setConfirmEmptyFolder(false);
       showBanner(
@@ -1061,13 +1154,29 @@ function WebmailContent() {
       throw new Error(data.error || "Failed to send email");
     }
 
-    showBanner("Email sent & saved to Sent folder.");
+    const isReply = Boolean(payload.replyFolder && payload.replyId);
+    showBanner(isReply ? "Reply sent." : "Email sent & saved to Sent folder.");
     void refreshMeta();
-    if (
-      activeFolder === ".Sent" ||
-      activeFolder === ".Drafts" ||
-      payload.replyFolder === activeFolder
-    ) {
+
+    const nextAnchorId =
+      typeof data.updatedReplyId === "string" && data.updatedReplyId
+        ? data.updatedReplyId
+        : payload.replyId;
+
+    if (isReply && payload.replyFolder && nextAnchorId) {
+      // Sync renamed replied-to message ID & replied badge in message list
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.folder === payload.replyFolder && m.id === payload.replyId
+            ? { ...m, id: nextAnchorId, replied: true, unread: false }
+            : m
+        )
+      );
+      // Reload the open thread so the newly sent reply appears immediately below (Gmail-style)
+      await refreshOpenThread(payload.replyFolder, nextAnchorId);
+    }
+
+    if (activeFolder === ".Sent" || activeFolder === ".Drafts") {
       void loadFolderMessages(activeFolder, searchQuery, unreadOnly);
     }
   }
@@ -1158,6 +1267,7 @@ function WebmailContent() {
           if (selectedDetail?.id === draftId) {
             setSelectedId(null);
             setSelectedDetail(null);
+      setThreadMessages([]);
           }
         }
       } catch {
@@ -1476,27 +1586,6 @@ function WebmailContent() {
         </div>
       </header>
 
-      {banner && (
-        <div
-          role={banner.tone === "error" ? "alert" : "status"}
-          className={`mx-4 mt-3 flex items-center justify-between gap-3 rounded-xl border px-4 py-2 text-xs font-medium ${
-            banner.tone === "success"
-              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-              : "border-rose-200 bg-rose-50 text-rose-800"
-          }`}
-        >
-          <span>{banner.text}</span>
-          <button
-            type="button"
-            onClick={() => setBanner(null)}
-            aria-label="Dismiss notification"
-            className="rounded p-0.5 opacity-70 hover:opacity-100"
-          >
-            <X className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-        </div>
-      )}
-
       {/* 3-pane Gmail-style layout */}
       <div className="grid flex-1 grid-cols-1 gap-3 p-3.5 lg:grid-cols-12">
         {/* Left Sidebar: Compose + Folders */}
@@ -1526,6 +1615,7 @@ function WebmailContent() {
                     setActiveFolder(item.id);
                     setSelectedId(null);
                     setSelectedDetail(null);
+      setThreadMessages([]);
                     setInlineComposer(null);
                   }}
                   className={`flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-xs transition ${
@@ -2009,6 +2099,7 @@ function WebmailContent() {
                     onClick={() => {
                       setSelectedId(null);
                       setSelectedDetail(null);
+      setThreadMessages([]);
                       setInlineComposer(null);
                     }}
                     title="Back to list"
@@ -2197,7 +2288,13 @@ function WebmailContent() {
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    onClick={() => startReplyOrForward(selectedDetail, "reply")}
+                    onClick={() =>
+                      startReplyOrForward(
+                        threadMessages[threadMessages.length - 1] ||
+                          selectedDetail,
+                        "reply"
+                      )
+                    }
                     title="Reply"
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-200"
                   >
@@ -2207,7 +2304,11 @@ function WebmailContent() {
                   <button
                     type="button"
                     onClick={() =>
-                      startReplyOrForward(selectedDetail, "reply_all")
+                      startReplyOrForward(
+                        threadMessages[threadMessages.length - 1] ||
+                          selectedDetail,
+                        "reply_all"
+                      )
                     }
                     title="Reply All"
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-200"
@@ -2218,7 +2319,11 @@ function WebmailContent() {
                   <button
                     type="button"
                     onClick={() =>
-                      startReplyOrForward(selectedDetail, "forward")
+                      startReplyOrForward(
+                        threadMessages[threadMessages.length - 1] ||
+                          selectedDetail,
+                        "forward"
+                      )
                     }
                     title="Forward"
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-200"
@@ -2238,174 +2343,344 @@ function WebmailContent() {
                 </div>
               </div>
 
-              {/* Scrollable Email Content + Bottom Reply Box */}
+              {/* Scrollable Gmail-style Conversation Thread + Bottom Reply Box */}
               <div className="flex-1 overflow-y-auto p-5">
-                {/* Subject & Folder badge */}
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <h2 className="text-lg font-bold tracking-tight text-slate-900">
-                      {selectedDetail.subject}
-                    </h2>
-                    <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
-                      {folderDisplayName(selectedDetail.folder, folders)}
-                    </span>
-                    {selectedDetail.replied && (
-                      <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
-                        <Check className="h-3 w-3" aria-hidden="true" />
-                        Replied
-                      </span>
-                    )}
-                  </div>
-                  {(selectedDetail.folder === ".Drafts" ||
-                    selectedDetail.draft) && (
-                    <button
-                      type="button"
-                      onClick={() => openDraftInComposer(selectedDetail)}
-                      className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
-                    >
-                      <FileEdit className="h-3.5 w-3.5" aria-hidden="true" />
-                      Edit Draft
-                    </button>
-                  )}
-                </div>
-
-                {/* Sender Metadata Card */}
                 {(() => {
-                  const sender = parseSenderDisplay(selectedDetail.from);
+                  const displayThread =
+                    threadMessages.length > 0 ? threadMessages : [selectedDetail];
+                  const latestThreadMsg =
+                    displayThread[displayThread.length - 1] || selectedDetail;
+                  const allExpanded = displayThread.every((m) =>
+                    expandedThreadKeys.has(threadMessageKey(m))
+                  );
+
                   return (
-                    <div className="mt-4 flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
-                      <div className="flex min-w-0 items-start gap-3">
-                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-indigo-100 text-xs font-bold text-indigo-700">
-                          {sender.initial}
-                        </div>
-                        <div className="min-w-0 space-y-0.5 text-xs text-slate-600">
-                          <div className="flex flex-wrap items-baseline gap-1.5">
-                            <span className="font-bold text-slate-900">
-                              {sender.name}
+                    <>
+                      {/* Subject, Thread Count & Folder badge */}
+                      <div className="flex flex-wrap items-start justify-between gap-3 pb-4">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <h2 className="text-lg font-bold tracking-tight text-slate-900">
+                            {selectedDetail.subject}
+                          </h2>
+                          {displayThread.length > 1 && (
+                            <span className="rounded-full bg-indigo-50 px-2.5 py-0.5 text-[11px] font-bold text-indigo-700 ring-1 ring-indigo-600/15">
+                              {displayThread.length} messages
                             </span>
-                            <span className="truncate font-mono text-[11px] text-slate-500">
-                              &lt;{sender.email}&gt;
-                            </span>
-                          </div>
-                          <div className="truncate text-[11px] text-slate-500">
-                            <span className="font-semibold text-slate-600">
-                              To:
-                            </span>{" "}
-                            <span className="font-mono">{selectedDetail.to}</span>
-                          </div>
-                          {selectedDetail.cc && (
-                            <div className="truncate text-[11px] text-slate-500">
-                              <span className="font-semibold text-slate-600">
-                                Cc:
-                              </span>{" "}
-                              <span className="font-mono">
-                                {selectedDetail.cc}
-                              </span>
-                            </div>
                           )}
-                          {selectedDetail.bcc && (
-                            <div className="truncate text-[11px] text-slate-500">
-                              <span className="font-semibold text-slate-600">
-                                Bcc:
-                              </span>{" "}
-                              <span className="font-mono">
-                                {selectedDetail.bcc}
-                              </span>
-                            </div>
+                          <span className="rounded-md bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-600">
+                            {folderDisplayName(selectedDetail.folder, folders)}
+                          </span>
+                          {selectedDetail.replied && (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+                              <Check className="h-3 w-3" aria-hidden="true" />
+                              Replied
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {displayThread.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (allExpanded) {
+                                  setExpandedThreadKeys(
+                                    new Set([threadMessageKey(latestThreadMsg)])
+                                  );
+                                } else {
+                                  setExpandedThreadKeys(
+                                    new Set(displayThread.map(threadMessageKey))
+                                  );
+                                }
+                              }}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+                            >
+                              {allExpanded ? (
+                                <>
+                                  <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Collapse all
+                                </>
+                              ) : (
+                                <>
+                                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                                  Expand all
+                                </>
+                              )}
+                            </button>
+                          )}
+                          {(selectedDetail.folder === ".Drafts" ||
+                            selectedDetail.draft) && (
+                            <button
+                              type="button"
+                              onClick={() => openDraftInComposer(selectedDetail)}
+                              className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500"
+                            >
+                              <FileEdit className="h-3.5 w-3.5" aria-hidden="true" />
+                              Edit Draft
+                            </button>
                           )}
                         </div>
                       </div>
-                      <div className="shrink-0 text-[11px] tabular-nums text-slate-500">
-                        {new Date(selectedDetail.date).toLocaleString()}
+
+                      {/* Stacked Gmail Conversation Messages (oldest -> newest) */}
+                      <div className="space-y-3">
+                        {displayThread.map((msg, idx) => {
+                          const key = threadMessageKey(msg);
+                          const isExpanded =
+                            displayThread.length === 1 ||
+                            expandedThreadKeys.has(key);
+                          const sender = parseSenderDisplay(msg.from);
+                          const isSentByMe =
+                            msg.folder === ".Sent" ||
+                            sender.email === email.toLowerCase();
+                          const isLast = idx === displayThread.length - 1;
+
+                          const toggleExpand = () => {
+                            if (displayThread.length === 1) return;
+                            setExpandedThreadKeys((prev) => {
+                              const next = new Set(prev);
+                              if (next.has(key)) next.delete(key);
+                              else next.add(key);
+                              return next;
+                            });
+                          };
+
+                          if (!isExpanded) {
+                            return (
+                              <button
+                                key={key}
+                                type="button"
+                                onClick={toggleExpand}
+                                className="flex w-full items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-4 py-3 text-left transition hover:border-slate-300 hover:bg-slate-100/70"
+                              >
+                                <div className="flex min-w-0 items-center gap-3">
+                                  <div
+                                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                                      isSentByMe
+                                        ? "bg-emerald-100 text-emerald-700"
+                                        : "bg-indigo-100 text-indigo-700"
+                                    }`}
+                                  >
+                                    {sender.initial}
+                                  </div>
+                                  <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                      <span className="truncate text-xs font-bold text-slate-900">
+                                        {isSentByMe ? "You" : sender.name}
+                                      </span>
+                                      {isSentByMe && (
+                                        <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700">
+                                          Sent
+                                        </span>
+                                      )}
+                                    </div>
+                                    <p className="mt-0.5 truncate text-xs text-slate-500">
+                                      {getMessageSnippet(msg)}
+                                    </p>
+                                  </div>
+                                </div>
+                                <div className="flex shrink-0 items-center gap-2 text-[11px] tabular-nums text-slate-500">
+                                  {msg.attachments.length > 0 && (
+                                    <Paperclip
+                                      className="h-3.5 w-3.5 text-slate-400"
+                                      aria-hidden="true"
+                                    />
+                                  )}
+                                  <span>{formatMessageDate(msg.date)}</span>
+                                </div>
+                              </button>
+                            );
+                          }
+
+                          return (
+                            <article
+                              key={key}
+                              className={`overflow-hidden rounded-2xl border bg-white ${
+                                isLast && displayThread.length > 1
+                                  ? "border-indigo-200/80 shadow-xs"
+                                  : "border-slate-200/80"
+                              }`}
+                            >
+                              {/* Message Header */}
+                              <div className="flex items-start justify-between gap-3 border-b border-slate-100 px-4 py-3.5">
+                                <div
+                                  onClick={
+                                    displayThread.length > 1
+                                      ? toggleExpand
+                                      : undefined
+                                  }
+                                  className={`flex min-w-0 flex-1 items-start gap-3 ${
+                                    displayThread.length > 1 ? "cursor-pointer" : ""
+                                  }`}
+                                >
+                                  <div
+                                    className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-xs font-bold ${
+                                      isSentByMe
+                                        ? "bg-emerald-100 text-emerald-700"
+                                        : "bg-indigo-100 text-indigo-700"
+                                    }`}
+                                  >
+                                    {sender.initial}
+                                  </div>
+                                  <div className="min-w-0 space-y-0.5 text-xs text-slate-600">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span className="font-bold text-slate-900">
+                                        {isSentByMe ? `${sender.name} (You)` : sender.name}
+                                      </span>
+                                      <span className="truncate font-mono text-[11px] text-slate-500">
+                                        &lt;{sender.email}&gt;
+                                      </span>
+                                      {isSentByMe && (
+                                        <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 ring-1 ring-emerald-600/15">
+                                          Sent
+                                        </span>
+                                      )}
+                                    </div>
+                                    <div className="truncate text-[11px] text-slate-500">
+                                      <span className="font-semibold text-slate-600">
+                                        To:
+                                      </span>{" "}
+                                      <span className="font-mono">{msg.to}</span>
+                                    </div>
+                                    {msg.cc && (
+                                      <div className="truncate text-[11px] text-slate-500">
+                                        <span className="font-semibold text-slate-600">
+                                          Cc:
+                                        </span>{" "}
+                                        <span className="font-mono">{msg.cc}</span>
+                                      </div>
+                                    )}
+                                    {msg.bcc && (
+                                      <div className="truncate text-[11px] text-slate-500">
+                                        <span className="font-semibold text-slate-600">
+                                          Bcc:
+                                        </span>{" "}
+                                        <span className="font-mono">{msg.bcc}</span>
+                                      </div>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="flex shrink-0 items-center gap-1">
+                                  <span className="mr-1 text-[11px] tabular-nums text-slate-500">
+                                    {new Date(msg.date).toLocaleString()}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    title="Reply to this message"
+                                    aria-label="Reply to this message"
+                                    onClick={() => startReplyOrForward(msg, "reply")}
+                                    className="rounded-lg p-1.5 text-slate-500 hover:bg-indigo-50 hover:text-indigo-700"
+                                  >
+                                    <Reply className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Forward this message"
+                                    aria-label="Forward this message"
+                                    onClick={() => startReplyOrForward(msg, "forward")}
+                                    className="rounded-lg p-1.5 text-slate-500 hover:bg-indigo-50 hover:text-indigo-700"
+                                  >
+                                    <Forward className="h-3.5 w-3.5" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </div>
+
+                              {/* Attachments */}
+                              {msg.attachments.length > 0 && (
+                                <div className="flex flex-wrap gap-2 border-b border-slate-100 bg-slate-50/40 px-4 py-2.5">
+                                  {msg.attachments.map((att) => (
+                                    <a
+                                      key={att.index}
+                                      href={buildWebmailUrl({
+                                        action: "attachment",
+                                        folder: msg.folder,
+                                        id: msg.id,
+                                        index: String(att.index),
+                                      })}
+                                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-100"
+                                    >
+                                      <Paperclip
+                                        className="h-3.5 w-3.5 text-indigo-600"
+                                        aria-hidden="true"
+                                      />
+                                      <span className="max-w-[200px] truncate">
+                                        {att.filename}
+                                      </span>
+                                      <span className="text-slate-400">
+                                        ({Math.max(1, Math.round(att.sizeBytes / 1024))} KB)
+                                      </span>
+                                      <Download
+                                        className="h-3.5 w-3.5 text-slate-500"
+                                        aria-hidden="true"
+                                      />
+                                    </a>
+                                  ))}
+                                </div>
+                              )}
+
+                              {/* Message Body */}
+                              <div className="p-3">
+                                {msg.htmlBody ? (
+                                  <iframe
+                                    title={`Email content: ${msg.subject}`}
+                                    sandbox="allow-popups allow-popups-to-escape-sandbox"
+                                    srcDoc={buildEmailIframeDoc(msg.htmlBody)}
+                                    className={`w-full rounded-xl border border-slate-100 bg-white ${
+                                      displayThread.length > 1
+                                        ? "h-[38vh]"
+                                        : "h-[52vh]"
+                                    }`}
+                                  />
+                                ) : (
+                                  <pre className="min-h-[120px] whitespace-pre-wrap rounded-xl bg-slate-50/40 p-4 font-sans text-sm leading-relaxed text-slate-800">
+                                    {msg.textBody || "(Empty message body)"}
+                                  </pre>
+                                )}
+                              </div>
+                            </article>
+                          );
+                        })}
+                        <div ref={threadBottomRef} />
                       </div>
-                    </div>
+
+                      {/* Gmail-style Bottom Reply / Reply All / Forward Bar */}
+                      {!inlineComposer && (
+                        <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              startReplyOrForward(latestThreadMsg, "reply")
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                          >
+                            <Reply className="h-3.5 w-3.5" aria-hidden="true" />
+                            Reply
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              startReplyOrForward(latestThreadMsg, "reply_all")
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                          >
+                            <ReplyAll className="h-3.5 w-3.5" aria-hidden="true" />
+                            Reply All
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              startReplyOrForward(latestThreadMsg, "forward")
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
+                          >
+                            <Forward className="h-3.5 w-3.5" aria-hidden="true" />
+                            Forward
+                          </button>
+                        </div>
+                      )}
+                    </>
                   );
                 })()}
-
-                {/* Attachments */}
-                {selectedDetail.attachments.length > 0 && (
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    {selectedDetail.attachments.map((att) => (
-                      <a
-                        key={att.index}
-                        href={buildWebmailUrl({
-                          action: "attachment",
-                          folder: selectedDetail.folder,
-                          id: selectedDetail.id,
-                          index: String(att.index),
-                        })}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-100"
-                      >
-                        <Paperclip
-                          className="h-3.5 w-3.5 text-indigo-600"
-                          aria-hidden="true"
-                        />
-                        <span className="max-w-[200px] truncate">
-                          {att.filename}
-                        </span>
-                        <span className="text-slate-400">
-                          ({Math.max(1, Math.round(att.sizeBytes / 1024))} KB)
-                        </span>
-                        <Download
-                          className="h-3.5 w-3.5 text-slate-500"
-                          aria-hidden="true"
-                        />
-                      </a>
-                    ))}
-                  </div>
-                )}
-
-                {/* Email Body */}
-                <div className="mt-4">
-                  {selectedDetail.htmlBody ? (
-                    <iframe
-                      title="Email content"
-                      sandbox="allow-popups allow-popups-to-escape-sandbox"
-                      srcDoc={buildEmailIframeDoc(selectedDetail.htmlBody)}
-                      className="h-[52vh] w-full rounded-xl border border-slate-200/70 bg-white"
-                    />
-                  ) : (
-                    <pre className="min-h-[220px] whitespace-pre-wrap rounded-xl border border-slate-100 bg-slate-50/40 p-4 font-sans text-sm leading-relaxed text-slate-800">
-                      {selectedDetail.textBody || "(Empty message body)"}
-                    </pre>
-                  )}
-                </div>
-
-                {/* Gmail-style Bottom Reply / Reply All / Forward Bar */}
-                {!inlineComposer && (
-                  <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-4">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        startReplyOrForward(selectedDetail, "reply")
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
-                    >
-                      <Reply className="h-3.5 w-3.5" aria-hidden="true" />
-                      Reply
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        startReplyOrForward(selectedDetail, "reply_all")
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
-                    >
-                      <ReplyAll className="h-3.5 w-3.5" aria-hidden="true" />
-                      Reply All
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() =>
-                        startReplyOrForward(selectedDetail, "forward")
-                      }
-                      className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 transition hover:border-indigo-300 hover:bg-indigo-50 hover:text-indigo-700"
-                    >
-                      <Forward className="h-3.5 w-3.5" aria-hidden="true" />
-                      Forward
-                    </button>
-                  </div>
-                )}
 
                 {/* Inline Reply / Forward Composer */}
                 <div ref={inlineComposerAnchorRef}>
@@ -2460,14 +2735,16 @@ function WebmailContent() {
 
 export default function WebmailPage() {
   return (
-    <Suspense
-      fallback={
-        <div className="flex min-h-screen items-center justify-center bg-[#FAFAFB] text-sm text-slate-500">
-          Loading WPCloud Webmail...
-        </div>
-      }
-    >
-      <WebmailContent />
-    </Suspense>
+    <ToastProvider position="bottom-left">
+      <Suspense
+        fallback={
+          <div className="flex min-h-screen items-center justify-center bg-[#FAFAFB] text-sm text-slate-500">
+            Loading WPCloud Webmail...
+          </div>
+        }
+      >
+        <WebmailContent />
+      </Suspense>
+    </ToastProvider>
   );
 }

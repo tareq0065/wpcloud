@@ -2037,8 +2037,11 @@ ${sniDovecotBlocks}
     await this.runSafeCommand("mail.postconf", "postconf", [
       "-e",
       "inet_interfaces=all",
-      "inet_protocols=all",
+      "inet_protocols=ipv4",
       "mydestination=localhost",
+      ...(issuedMailCerts[0]?.mailHostname
+        ? [`myhostname=${issuedMailCerts[0].mailHostname}`]
+        : []),
       `virtual_mailbox_domains=${domainsPath}`,
       `virtual_mailbox_maps=hash:${vmailboxPath}`,
       "virtual_transport=lmtp:unix:private/dovecot-lmtp",
