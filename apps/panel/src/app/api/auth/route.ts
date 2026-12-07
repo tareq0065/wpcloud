@@ -1,41 +1,84 @@
 import { NextRequest, NextResponse } from "next/server";
 import {
-  createSessionToken,
-  generateTotpCode,
-  hashPassword,
-  requireAdminSession,
-  SESSION_COOKIE_NAME,
+  createUserSessionToken,
+  LEGACY_SESSION_COOKIE,
+  USER_SESSION_COOKIE,
   verifyPassword,
-  verifySessionToken,
-  verifyTotpCode,
+  verifyUserSessionToken,
 } from "@/lib/auth";
-import { getDb, saveDb } from "@/lib/store";
+import {
+  errorJsonResponse,
+  getClientIpKey,
+  getSurfaceFromRequest,
+  isRequestHttps,
+  requireCustomerActor,
+  sanitizeUser,
+} from "@/lib/request-actor";
+import {
+  evaluateCustomerLoginEligibility,
+  getUserByEmail,
+  getUserById,
+  recordCustomerLastLogin,
+  updateCustomerPassword,
+} from "@/lib/store";
 
 const MAX_FAILED_ATTEMPTS = 10;
 const WINDOW_MS = 15 * 60 * 1000;
-const failedLoginAttempts = new Map<string, { count: number; resetAt: number }>();
-
-function getClientKey(req: NextRequest): string {
-  const forwarded = req.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  const realIp = req.headers.get("x-real-ip")?.trim();
-  return forwarded || realIp || "local";
-}
+const failedLoginAttempts = new Map<
+  string,
+  { count: number; resetAt: number }
+>();
 
 export async function GET(req: NextRequest) {
-  const token = req.cookies.get(SESSION_COOKIE_NAME)?.value;
-  const session = verifySessionToken(token);
-  const db = await getDb();
+  const surface = getSurfaceFromRequest(req);
+  if (surface !== "portal") {
+    return NextResponse.json(
+      { error: "Forbidden: customer auth is only available on the portal surface." },
+      { status: 403 }
+    );
+  }
+
+  const token = req.cookies.get(USER_SESSION_COOKIE)?.value;
+  const session = verifyUserSessionToken(token);
+  if (!session) {
+    return NextResponse.json({ authenticated: false });
+  }
+
+  const user = await getUserById(session.sub);
+  if (!user) {
+    const res = NextResponse.json({ authenticated: false });
+    res.cookies.delete(USER_SESSION_COOKIE);
+    return res;
+  }
+
+  const eligibility = await evaluateCustomerLoginEligibility(user);
+  if (!eligibility.allowed) {
+    const res = NextResponse.json({
+      authenticated: false,
+      reason: eligibility.reason,
+      error: eligibility.message,
+    });
+    res.cookies.delete(USER_SESSION_COOKIE);
+    return res;
+  }
 
   return NextResponse.json({
-    authenticated: Boolean(session),
-    username: session ? session.sub : null,
-    totpEnabled: db.settings.totpEnabled,
+    authenticated: true,
+    user: sanitizeUser(eligibility.user),
   });
 }
 
 export async function POST(req: NextRequest) {
+  const surface = getSurfaceFromRequest(req);
+  if (surface !== "portal") {
+    return NextResponse.json(
+      { error: "Forbidden: customer login is only available on the portal surface." },
+      { status: 403 }
+    );
+  }
+
   try {
-    const clientKey = getClientKey(req);
+    const clientKey = getClientIpKey(req);
     const now = Date.now();
     const record = failedLoginAttempts.get(clientKey);
     if (record && record.resetAt > now && record.count >= MAX_FAILED_ATTEMPTS) {
@@ -46,19 +89,27 @@ export async function POST(req: NextRequest) {
     }
 
     const body = (await req.json()) as {
-      username?: string;
+      email?: string;
       password?: string;
-      totpCode?: string;
     };
-    const db = await getDb();
 
-    const username = (body.username || "").trim();
+    const email = (body.email || "").trim().toLowerCase();
     const password = body.password || "";
+
+    if (!email || !password) {
+      return NextResponse.json(
+        { error: "Email and password are required." },
+        { status: 400 }
+      );
+    }
 
     const recordFailure = () => {
       const current = failedLoginAttempts.get(clientKey);
       if (!current || current.resetAt <= now) {
-        failedLoginAttempts.set(clientKey, { count: 1, resetAt: now + WINDOW_MS });
+        failedLoginAttempts.set(clientKey, {
+          count: 1,
+          resetAt: now + WINDOW_MS,
+        });
       } else {
         failedLoginAttempts.set(clientKey, {
           count: current.count + 1,
@@ -67,135 +118,90 @@ export async function POST(req: NextRequest) {
       }
     };
 
-    if (username !== db.settings.adminUsername) {
+    const user = await getUserByEmail(email);
+    if (!user || !verifyPassword(password, user.passwordHash)) {
       recordFailure();
       return NextResponse.json(
-        { error: "Invalid username or password." },
+        { error: "Invalid email or password." },
         { status: 401 }
       );
     }
 
-    const validPass = verifyPassword(password, db.settings.adminPasswordHash);
-
-    if (!validPass) {
-      recordFailure();
+    const eligibility = await evaluateCustomerLoginEligibility(user);
+    if (!eligibility.allowed) {
       return NextResponse.json(
-        { error: "Invalid username or password." },
-        { status: 401 }
+        { error: eligibility.message, reason: eligibility.reason },
+        { status: 403 }
       );
     }
 
     failedLoginAttempts.delete(clientKey);
 
-    if (db.settings.totpEnabled) {
-      if (!body.totpCode) {
-        return NextResponse.json(
-          { error: "Enter your 6-digit 2FA authenticator code.", requireTotp: true },
-          { status: 401 }
-        );
-      }
-      if (!verifyTotpCode(db.settings.totpSecret, body.totpCode)) {
-        return NextResponse.json(
-          { error: "Invalid 6-digit 2FA code.", requireTotp: true },
-          { status: 401 }
-        );
-      }
-    }
+    const stored = await recordCustomerLastLogin(eligibility.user.id);
 
-    const isHttps =
-      req.nextUrl.protocol === "https:" ||
-      req.headers.get("x-forwarded-proto") === "https";
-    const token = createSessionToken(db.settings.adminUsername);
+    const token = createUserSessionToken({
+      userId: eligibility.user.id,
+      email: eligibility.user.email,
+    });
+
     const res = NextResponse.json({
       ok: true,
-      username: db.settings.adminUsername,
+      user: sanitizeUser(stored || eligibility.user),
     });
-    res.cookies.set(SESSION_COOKIE_NAME, token, {
+    res.cookies.set(USER_SESSION_COOKIE, token, {
       httpOnly: true,
       sameSite: "lax",
-      secure: isHttps,
+      secure: isRequestHttps(req),
       path: "/",
       maxAge: 60 * 60 * 24 * 7,
     });
+    res.cookies.delete(LEGACY_SESSION_COOKIE);
     return res;
   } catch (err: unknown) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Login failed" },
-      { status: 400 }
-    );
+    return errorJsonResponse(err, "Login failed", 400);
   }
 }
 
 export async function PUT(req: NextRequest) {
-  const authError = requireAdminSession(req);
-  if (authError) return authError;
+  const auth = await requireCustomerActor(req);
+  if ("error" in auth) return auth.error;
 
   try {
     const body = (await req.json()) as {
-      action:
-        | "update_settings"
-        | "change_password"
-        | "toggle_totp";
-      vpsIpv4?: string;
-      vpsIpv6?: string;
-      panelHttps?: boolean;
-      contaboReverseDnsHostname?: string;
+      action?: string;
+      currentPassword?: string;
       newPassword?: string;
-      totpEnabled?: boolean;
     };
 
-    const db = await getDb();
-
-    if (body.action === "update_settings") {
-      if (body.vpsIpv4) db.settings.vpsIpv4 = body.vpsIpv4.trim();
-      if (typeof body.vpsIpv6 === "string")
-        db.settings.vpsIpv6 = body.vpsIpv6.trim();
-      if (typeof body.panelHttps === "boolean")
-        db.settings.panelHttps = body.panelHttps;
-      if (typeof body.contaboReverseDnsHostname === "string") {
-        db.settings.contaboReverseDnsHostname =
-          body.contaboReverseDnsHostname.trim();
-        db.mailServer.ptrRecordHost =
-          body.contaboReverseDnsHostname.trim();
-      }
-      await saveDb(db);
-      return NextResponse.json({ ok: true, settings: db.settings });
-    }
-
     if (body.action === "change_password") {
-      if (!body.newPassword || body.newPassword.length < 8) {
-        return NextResponse.json(
-          { error: "New password must be at least 8 characters." },
-          { status: 400 }
-        );
-      }
-      db.settings.adminPasswordHash = hashPassword(body.newPassword);
-      await saveDb(db);
-      return NextResponse.json({ ok: true });
-    }
-
-    if (body.action === "toggle_totp") {
-      db.settings.totpEnabled = Boolean(body.totpEnabled);
-      await saveDb(db);
+      const updated = await updateCustomerPassword(
+        auth.actor.id,
+        String(body.currentPassword || ""),
+        String(body.newPassword || "")
+      );
       return NextResponse.json({
         ok: true,
-        totpEnabled: db.settings.totpEnabled,
-        currentDemoCode: generateTotpCode(db.settings.totpSecret),
+        user: sanitizeUser(updated),
       });
     }
 
     return NextResponse.json({ error: "Unknown action" }, { status: 400 });
   } catch (err: unknown) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Update failed" },
-      { status: 400 }
-    );
+    return errorJsonResponse(err, "Password update failed", 400);
   }
 }
 
-export async function DELETE() {
+export async function DELETE(req: NextRequest) {
+  const surface = getSurfaceFromRequest(req);
+  if (surface !== "portal") {
+    return NextResponse.json(
+      { error: "Forbidden on this host surface." },
+      { status: 403 }
+    );
+  }
+
   const res = NextResponse.json({ ok: true });
-  res.cookies.delete(SESSION_COOKIE_NAME);
+  res.cookies.delete(USER_SESSION_COOKIE);
+  res.cookies.delete(LEGACY_SESSION_COOKIE);
   return res;
 }
-

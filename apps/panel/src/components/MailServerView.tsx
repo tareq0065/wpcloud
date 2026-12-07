@@ -1,15 +1,14 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
-import Link from "next/link";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ArrowRightLeft,
   Check,
   CheckCircle2,
   Copy,
   ExternalLink,
   Globe,
-  Inbox,
   KeyRound,
   Mail,
   Plus,
@@ -17,26 +16,50 @@ import {
   Send,
   Server,
   ShieldCheck,
+  Trash2,
   Wrench,
 } from "lucide-react";
 import type {
   DnsRecordInstruction,
   MailboxRecord,
+  MailDomainRecord,
   MailServerState,
 } from "@wpcloud/shared";
 import { NativeModalDialog } from "./NativeModalDialog";
+import { useToast } from "./ToastProvider";
+
+interface MailOwnerOption {
+  id: string;
+  email: string;
+  name: string;
+}
 
 interface MailServerViewProps {
+  role?: "admin" | "customer";
   initialDomainFilter?: string;
-  notify: (msg: string, tone?: "success" | "error") => void;
+  users?: MailOwnerOption[];
+  notify?: (msg: string, tone?: "success" | "error") => void;
 }
 
 export function MailServerView({
+  role = "admin",
   initialDomainFilter,
-  notify,
+  users = [],
+  notify: notifyProp,
 }: MailServerViewProps) {
+  const { notify: toastNotify } = useToast();
+  const notify = useCallback(
+    (msg: string, tone: "success" | "error" | "info" = "success") => {
+      if (notifyProp) {
+        notifyProp(msg, tone === "error" ? "error" : "success");
+      } else {
+        toastNotify(msg, tone);
+      }
+    },
+    [notifyProp, toastNotify]
+  );
+
   const [mailServer, setMailServer] = useState<MailServerState | null>(null);
-  const [vpsIpv4, setVpsIpv4] = useState("194.163.148.72");
   const [domainDnsMap, setDomainDnsMap] = useState<
     Record<string, DnsRecordInstruction[]>
   >({});
@@ -48,6 +71,7 @@ export function MailServerView({
   // Add domain modal
   const [addDomainOpen, setAddDomainOpen] = useState(false);
   const [newDomainInput, setNewDomainInput] = useState("");
+  const [newDomainOwnerId, setNewDomainOwnerId] = useState("");
 
   // Create mailbox modal
   const [createMailboxOpen, setCreateMailboxOpen] = useState(false);
@@ -57,14 +81,15 @@ export function MailServerView({
   const [mbPassword, setMbPassword] = useState("");
   const [mbQuotaMb, setMbQuotaMb] = useState(5120);
 
-  // Titan Mail / IMAP backup modal
-  const [titanSyncOpen, setTitanSyncOpen] = useState(false);
+  // IMAP backup modal (Titan / custom IMAP)
+  const [imapSyncOpen, setImapSyncOpen] = useState(false);
   const [sourceHost, setSourceHost] = useState("imap.titan.email");
+  const [sourcePort, setSourcePort] = useState(993);
   const [sourceEmail, setSourceEmail] = useState("");
   const [sourcePassword, setSourcePassword] = useState("");
   const [targetEmail, setTargetEmail] = useState("");
 
-  // Relay settings state
+  // Admin-only relay settings state
   const [deliveryMode, setDeliveryMode] = useState<"direct" | "relay">("direct");
   const [relayProvider, setRelayProvider] = useState<
     "brevo" | "ses" | "mailgun" | "custom"
@@ -74,60 +99,106 @@ export function MailServerView({
   const [relayUser, setRelayUser] = useState("");
   const [relayPass, setRelayPass] = useState("");
 
-  // Client setup modal (Gmail / Outlook / Apple Mail)
+  // Client setup modal
   const [clientSetupMailbox, setClientSetupMailbox] =
     useState<MailboxRecord | null>(null);
-  const [clientSetupTab, setClientSetupTab] = useState<"imap" | "gmail_web">("imap");
+  const [clientSetupTab, setClientSetupTab] = useState<"imap" | "gmail_web">(
+    "imap"
+  );
+
+  // Delete confirmations
+  const [deleteMailboxTarget, setDeleteMailboxTarget] =
+    useState<MailboxRecord | null>(null);
+  const [deleteDomainTarget, setDeleteDomainTarget] =
+    useState<MailDomainRecord | null>(null);
+
+  const initialFilterRef = useRef<string | undefined>(initialDomainFilter);
+  initialFilterRef.current = initialDomainFilter;
+  const appliedFilterRef = useRef<string | undefined>(undefined);
+  const hasLoadedOnceRef = useRef(false);
 
   const loadMailData = useCallback(async () => {
-    setLoading(true);
+    if (!hasLoadedOnceRef.current) {
+      setLoading(true);
+    }
     try {
       const res = await fetch("/api/mail");
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to load mail state");
+
+      hasLoadedOnceRef.current = true;
       setMailServer(data.mailServer);
-      setVpsIpv4(data.vpsIpv4);
       setDomainDnsMap(data.domainDnsMap || {});
-      setDeliveryMode(data.mailServer.deliveryMode);
-      setRelayProvider(data.mailServer.relayConfig.provider);
-      setRelayHost(data.mailServer.relayConfig.host);
-      setRelayPort(data.mailServer.relayConfig.port);
-      setRelayUser(data.mailServer.relayConfig.username);
-      setRelayPass(data.mailServer.relayConfig.password);
 
-      const domains = data.mailServer.domains || [];
-      if (initialDomainFilter) {
-        const match = domains.find(
-          (d: { domain: string }) => d.domain === initialDomainFilter
-        );
+      if (data.mailServer.deliveryMode) {
+        setDeliveryMode(data.mailServer.deliveryMode);
+      }
+      if (data.mailServer.relayConfig) {
+        setRelayProvider(data.mailServer.relayConfig.provider);
+        setRelayHost(data.mailServer.relayConfig.host);
+        setRelayPort(data.mailServer.relayConfig.port);
+        setRelayUser(data.mailServer.relayConfig.username);
+        setRelayPass(data.mailServer.relayConfig.password);
+      }
+
+      const domains = (data.mailServer.domains || []) as MailDomainRecord[];
+      const mailboxes = (data.mailServer.mailboxes || []) as MailboxRecord[];
+
+      let preferredDomainId = "";
+      const activeFilter = initialFilterRef.current;
+      if (activeFilter && appliedFilterRef.current !== activeFilter) {
+        const match = domains.find((d) => d.domain === activeFilter);
         if (match) {
-          setSelectedDomainId(match.id);
-          setMbDomainId(match.id);
-        } else if (domains[0]) {
-          setSelectedDomainId(domains[0].id);
-          setMbDomainId(domains[0].id);
+          preferredDomainId = match.id;
         }
-      } else if (domains[0] && !selectedDomainId) {
-        setSelectedDomainId(domains[0].id);
-        setMbDomainId(domains[0].id);
+        appliedFilterRef.current = activeFilter;
       }
 
-      if (data.mailServer.mailboxes?.[0] && !targetEmail) {
-        setTargetEmail(data.mailServer.mailboxes[0].email);
-        setSourceEmail(data.mailServer.mailboxes[0].email);
-      }
+      setSelectedDomainId((prev) => {
+        if (domains.length === 0) return "";
+        if (preferredDomainId) return preferredDomainId;
+        if (prev && domains.some((d) => d.id === prev)) return prev;
+        return domains[0].id;
+      });
+
+      setMbDomainId((prev) => {
+        if (domains.length === 0) return "";
+        if (preferredDomainId) return preferredDomainId;
+        if (prev && domains.some((d) => d.id === prev)) return prev;
+        return domains[0].id;
+      });
+
+      setTargetEmail((prev) => {
+        if (mailboxes.length === 0) return "";
+        if (prev && mailboxes.some((m) => m.email === prev)) return prev;
+        return mailboxes[0].email;
+      });
+
+      setSourceEmail((prev) => prev || mailboxes[0]?.email || "");
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : "Failed to load mail", "error");
     } finally {
       setLoading(false);
     }
-  }, [initialDomainFilter, notify, selectedDomainId, targetEmail]);
+  }, [notify]);
 
   useEffect(() => {
     void loadMailData();
   }, [loadMailData]);
 
-  // Poll live sync progress while a Titan IMAP backup job is running
+  useEffect(() => {
+    if (!mailServer || !initialDomainFilter) return;
+    if (appliedFilterRef.current === initialDomainFilter) return;
+    const match = mailServer.domains.find(
+      (d) => d.domain === initialDomainFilter
+    );
+    appliedFilterRef.current = initialDomainFilter;
+    if (match) {
+      setSelectedDomainId(match.id);
+      setMbDomainId(match.id);
+    }
+  }, [initialDomainFilter, mailServer]);
+
   const hasRunningSync = Boolean(
     mailServer?.syncJobs?.some((j) => j.status === "running")
   );
@@ -159,15 +230,23 @@ export function MailServerView({
       const res = await fetch("/api/mail", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: "add_domain", domain: newDomainInput }),
+        body: JSON.stringify({
+          action: "add_domain",
+          domain: newDomainInput.trim().toLowerCase(),
+          ...(role === "admin" && newDomainOwnerId
+            ? { ownerId: newDomainOwnerId }
+            : {}),
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Could not add domain");
       setAddDomainOpen(false);
       setNewDomainInput("");
+      setNewDomainOwnerId("");
       await loadMailData();
       setSelectedDomainId(data.domain.id);
-      notify(`Attached mail domain ${data.domain.domain} & generated 2048-bit DKIM key!`);
+      setMbDomainId(data.domain.id);
+      notify(`Added mail domain ${data.domain.domain}`);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : "Failed", "error");
     } finally {
@@ -185,8 +264,8 @@ export function MailServerView({
         body: JSON.stringify({
           action: "create_mailbox",
           domainId: mbDomainId,
-          localPart: mbLocalPart,
-          displayName: mbDisplayName,
+          localPart: mbLocalPart.trim().toLowerCase(),
+          displayName: mbDisplayName.trim(),
           password: mbPassword,
           quotaMb: mbQuotaMb,
         }),
@@ -198,7 +277,7 @@ export function MailServerView({
       setMbDisplayName("");
       setMbPassword("");
       await loadMailData();
-      notify(`Created mailbox ${data.mailbox.email}!`);
+      notify(`Created mailbox ${data.mailbox.email}`);
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : "Failed", "error");
     } finally {
@@ -206,7 +285,58 @@ export function MailServerView({
     }
   }
 
-  async function handleTitanSync(e: React.FormEvent) {
+  async function handleConfirmDeleteMailbox() {
+    if (!deleteMailboxTarget) return;
+    setBusy("delete_mailbox");
+    try {
+      const res = await fetch("/api/mail", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "delete_mailbox",
+          mailboxId: deleteMailboxTarget.id,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not delete mailbox");
+      notify(`Deleted mailbox ${deleteMailboxTarget.email}`);
+      setDeleteMailboxTarget(null);
+      await loadMailData();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : "Delete failed", "error");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleConfirmDeleteDomain() {
+    if (!deleteDomainTarget) return;
+    setBusy("delete_domain");
+    try {
+      const res = await fetch("/api/mail", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "delete_domain",
+          domainId: deleteDomainTarget.id,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Could not delete mail domain");
+      const deletedId = deleteDomainTarget.id;
+      notify(`Deleted mail domain ${deleteDomainTarget.domain}`);
+      setDeleteDomainTarget(null);
+      setSelectedDomainId((prev) => (prev === deletedId ? "" : prev));
+      setMbDomainId((prev) => (prev === deletedId ? "" : prev));
+      await loadMailData();
+    } catch (err: unknown) {
+      notify(err instanceof Error ? err.message : "Delete failed", "error");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleImapSync(e: React.FormEvent) {
     e.preventDefault();
     setBusy("titan_sync");
     try {
@@ -215,21 +345,22 @@ export function MailServerView({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           action: "titan_imapsync",
-          sourceHost,
-          sourceEmail,
+          sourceHost: sourceHost.trim(),
+          sourcePort: Number(sourcePort) || 993,
+          sourceEmail: sourceEmail.trim(),
           sourcePassword,
           targetEmail,
         }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "IMAP sync failed");
-      setTitanSyncOpen(false);
+      setImapSyncOpen(false);
       setSourcePassword("");
       await loadMailData();
       notify(
         data.syncJob.status === "running"
-          ? `Connected to ${sourceHost}! Backing up ${sourceEmail} into ${targetEmail} in the background...`
-          : `Backed up ${data.syncJob.messagesCopied.toLocaleString()} emails from ${sourceHost} (${sourceEmail}) into ${targetEmail}!`
+          ? `Backing up ${sourceEmail} into ${targetEmail} in the background...`
+          : `Backed up ${data.syncJob.messagesCopied.toLocaleString()} emails into ${targetEmail}.`
       );
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : "Sync failed", "error");
@@ -249,9 +380,12 @@ export function MailServerView({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to set up mail stack");
       setMailServer(data.mailServer);
-      notify("Postfix (SMTP 25/465/587), Dovecot (IMAP 993 / POP3 995), and OpenDKIM are active!");
+      notify("Postfix, Dovecot, and OpenDKIM mail stack active.");
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : "Mail server setup failed", "error");
+      notify(
+        err instanceof Error ? err.message : "Mail server setup failed",
+        "error"
+      );
     } finally {
       setBusy(null);
     }
@@ -268,9 +402,14 @@ export function MailServerView({
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to issue mail SSL");
       setMailServer(data.mailServer);
-      notify(`Issued Let's Encrypt SSL for ${data.domain.mailHostname} & wired into Dovecot/Postfix!`);
+      notify(
+        `Issued Let's Encrypt SAN SSL for ${data.domain.mailHostname} & ${data.domain.webmailHostname || `webmail.${data.domain.domain}`}.`
+      );
     } catch (err: unknown) {
-      notify(err instanceof Error ? err.message : "Mail SSL issuance failed", "error");
+      notify(
+        err instanceof Error ? err.message : "Mail SSL issuance failed",
+        "error"
+      );
     } finally {
       setBusy(null);
     }
@@ -300,8 +439,8 @@ export function MailServerView({
       setMailServer(data.mailServer);
       notify(
         deliveryMode === "direct"
-          ? "Outgoing mail set to Direct Delivery (Port 25 on Contabo VPS)."
-          : `Outgoing mail routed through ${relayProvider.toUpperCase()} SMTP Relay (${relayHost}).`
+          ? "Outbound mail set to Direct Delivery (Port 25)."
+          : `Outbound mail routed via ${relayProvider.toUpperCase()} relay.`
       );
     } catch (err: unknown) {
       notify(err instanceof Error ? err.message : "Failed", "error");
@@ -310,13 +449,29 @@ export function MailServerView({
     }
   }
 
-  if (loading || !mailServer) {
+  if (!mailServer) {
     return (
       <div className="rounded-2xl border border-slate-200/80 bg-white p-8 shadow-2xs">
-        <div className="flex items-center gap-3 text-sm text-slate-500">
-          <RefreshCw className="h-4 w-4 animate-spin text-indigo-600" />
-          Loading Mail Server &amp; Titan IMAP Backup module...
-        </div>
+        {loading ? (
+          <div className="flex items-center gap-3 text-sm text-slate-500">
+            <RefreshCw className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
+            Loading Mail &amp; Webmail workspace...
+          </div>
+        ) : (
+          <div className="flex items-center justify-between gap-4">
+            <p className="text-sm font-medium text-rose-700">
+              Could not load Mail &amp; Webmail workspace.
+            </p>
+            <button
+              type="button"
+              onClick={() => void loadMailData()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Retry
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -327,60 +482,57 @@ export function MailServerView({
   const activeDnsRecords = activeDomain
     ? domainDnsMap[activeDomain.id] || []
     : [];
+  const activeWebmailHost = activeDomain
+    ? activeDomain.webmailHostname || `webmail.${activeDomain.domain}`
+    : "";
+  const activeWebmailSslReady = Boolean(
+    activeDomain && (activeDomain.webmailSslEnabled ?? activeDomain.sslEnabled)
+  );
 
   return (
     <div className="space-y-6">
-      {/* Top Banner */}
+      {/* Top Header Card */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
             <h1 className="text-xl font-bold tracking-tight text-slate-900">
-              Multi-Domain Mail Server &amp; Titan Mail Backup
+              {role === "admin"
+                ? "Mail Server & Domain Webmail"
+                : "Email Domains, Mailboxes & Backups"}
             </h1>
-            {mailServer.installed ? (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">
-                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-                Postfix SMTP + Dovecot IMAP Active
-              </span>
-            ) : (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-800 ring-1 ring-amber-600/20">
-                <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-                Maildir Backup &amp; Webmail Ready (External IMAP/SMTP Not Installed)
-              </span>
+            {role === "admin" && (
+              mailServer.installed ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700 ring-1 ring-emerald-600/20">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                  Postfix + Dovecot + OpenDKIM Active
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-800 ring-1 ring-amber-600/20">
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+                  Mail Stack Not Installed
+                </span>
+              )
             )}
           </div>
           <p className="mt-1 text-xs text-slate-500">
-            Create client mailboxes like{" "}
-            <code className="font-mono text-indigo-600">me@example.com</code>,
-            back up existing emails from <strong>Titan Mail (Hostinger)</strong> over IMAP (
-            <code className="font-mono">imap.titan.email</code>), and read them in{" "}
-            <Link href="/mail" className="font-semibold text-indigo-600 hover:underline">
-              WPCloud Webmail
-            </Link>
-            .
+            Create mailboxes, configure the 6 mandatory mail DNS records, enable
+            domain-locked HTTPS webmail (<code className="font-mono">https://webmail.&lt;domain&gt;</code>),
+            and run IMAP email backups.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <Link
-            href="/mail"
-            target="_blank"
-            className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
-          >
-            <ExternalLink className="h-3.5 w-3.5" />
-            Open Webmail (/mail)
-          </Link>
-          {!mailServer.installed && (
+          {role === "admin" && !mailServer.installed && (
             <button
               type="button"
               disabled={busy === "setup_mail"}
               onClick={() => void handleSetupMailStack()}
               className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
             >
-              <Wrench className="h-3.5 w-3.5" />
+              <Wrench className="h-3.5 w-3.5" aria-hidden="true" />
               {busy === "setup_mail"
-                ? "Installing Dovecot + Postfix..."
-                : "Setup IMAP/SMTP Server"}
+                ? "Installing Stack..."
+                : "Setup Mail Stack"}
             </button>
           )}
           <button
@@ -388,40 +540,43 @@ export function MailServerView({
             onClick={() => setAddDomainOpen(true)}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
           >
-            <Globe className="h-3.5 w-3.5 text-indigo-600" />
-            Attach Mail Domain
+            <Globe className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
+            Add Mail Domain
           </button>
           <button
             type="button"
-            onClick={() => setTitanSyncOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+            onClick={() => setImapSyncOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
           >
-            <ArrowRightLeft className="h-3.5 w-3.5 text-amber-700" />
-            Backup / Sync from Titan Mail
+            <ArrowRightLeft className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
+            IMAP Backup
           </button>
           <button
             type="button"
             onClick={() => setCreateMailboxOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:from-indigo-500 hover:to-violet-500"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white shadow-2xs hover:bg-indigo-500"
           >
-            <Plus className="h-3.5 w-3.5" />
-            Create Mailbox (me@domain)
+            <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+            Create Mailbox
           </button>
         </div>
       </div>
 
-      {/* Mailboxes Table + Titan Sync History */}
+      {/* Mailboxes Table + Admin-Only Outbound Delivery Card */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs lg:col-span-8">
+        <div
+          className={`rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs ${
+            role === "admin" ? "lg:col-span-8" : "lg:col-span-12"
+          }`}
+        >
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-base font-semibold text-slate-900">
-                Hosted Client Mailboxes ({mailServer.mailboxes.length})
+                Mailboxes ({mailServer.mailboxes.length})
               </h2>
               <p className="mt-0.5 text-xs text-slate-500">
-                Clients can sign in via Webmail or any mail app using IMAP (993
-                SSL) &amp; SMTP (587 STARTTLS) on{" "}
-                <code className="font-mono">mail.&lt;domain&gt;</code>.
+                Connect with IMAP (993 SSL), SMTP (587 STARTTLS / 465 SSL), or
+                your domain-locked HTTPS Webmail.
               </p>
             </div>
           </div>
@@ -435,42 +590,58 @@ export function MailServerView({
             <table
               style={
                 {
-                  "--label-2": "Domain",
-                  "--label-3": "Storage Quota",
-                  "--label-4": "Titan / IMAP Backup Status",
-                  "--label-5": "Actions",
+                  "--label-2": '"Domain"',
+                  "--label-3": '"Usage"',
+                  "--label-4": '"Backup Status"',
+                  "--label-5": '"Actions"',
                 } as React.CSSProperties
               }
             >
               <caption id="mailboxes-table-caption" className="sr-only">
-                Hosted client mailboxes across all domains
+                Hosted mailboxes
               </caption>
               <thead className="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
-                  <th className="px-4 py-3">Email Address</th>
-                  <th className="px-4 py-3">Domain</th>
-                  <th className="px-4 py-3">Quota Usage</th>
-                  <th className="px-4 py-3">Titan / IMAP Backup Status</th>
-                  <th className="px-4 py-3 text-right">Quick Action</th>
+                  <th scope="col" className="px-4 py-3">
+                    Email Address
+                  </th>
+                  <th scope="col" className="px-4 py-3">
+                    Domain
+                  </th>
+                  <th scope="col" className="px-4 py-3">
+                    Usage
+                  </th>
+                  <th scope="col" className="px-4 py-3">
+                    IMAP Backup
+                  </th>
+                  <th scope="col" className="px-4 py-3 text-right">
+                    Actions
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 text-xs">
                 {mailServer.mailboxes.length === 0 ? (
                   <tr>
                     <td colSpan={5} className="px-6 py-10 text-center">
-                      <Mail className="mx-auto h-8 w-8 text-slate-300" />
-                      <p className="mt-2 text-xs font-bold text-slate-800">
-                        No client mailboxes created yet
+                      <Mail
+                        className="mx-auto h-8 w-8 text-slate-300"
+                        aria-hidden="true"
+                      />
+                      <p className="mt-2 text-xs font-semibold text-slate-800">
+                        No mailboxes created yet
                       </p>
                       <p className="mt-0.5 text-[11px] text-slate-500">
-                        Click &ldquo;Create Mailbox (me@domain)&rdquo; above to set up your first email address.
+                        Attach a mail domain below, then click Create Mailbox.
                       </p>
                     </td>
                   </tr>
                 ) : (
                   mailServer.mailboxes.map((mb) => (
                     <tr key={mb.id}>
-                      <th className="px-4 py-3.5 text-left font-mono font-semibold text-slate-900">
+                      <th
+                        scope="row"
+                        className="px-4 py-3.5 text-left font-mono font-semibold text-slate-900"
+                      >
                         <div>{mb.email}</div>
                         <div className="font-sans text-[11px] font-normal text-slate-500">
                           {mb.displayName}
@@ -479,20 +650,21 @@ export function MailServerView({
                       <td className="px-4 py-3.5 font-mono text-slate-700">
                         {mb.domain}
                       </td>
-                      <td className="px-4 py-3.5 text-slate-700">
+                      <td className="px-4 py-3.5 tabular-nums text-slate-700">
                         <span className="font-semibold">{mb.usedMb} MB</span> /{" "}
                         {mb.quotaMb} MB
                       </td>
                       <td className="px-4 py-3.5">
                         {mb.lastSyncedFrom ? (
                           <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700">
-                            <CheckCircle2 className="h-3 w-3" />{" "}
+                            <CheckCircle2
+                              className="h-3 w-3 shrink-0"
+                              aria-hidden="true"
+                            />
                             {mb.lastSyncedFrom}
                           </span>
                         ) : (
-                          <span className="text-slate-400">
-                            Fresh mailbox (no IMAP import run yet)
-                          </span>
+                          <span className="text-slate-400">No backup yet</span>
                         )}
                       </td>
                       <td className="px-4 py-3.5 text-right">
@@ -505,20 +677,32 @@ export function MailServerView({
                             }}
                             className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100"
                           >
-                            <KeyRound className="h-3 w-3" />
-                            Gmail / App Setup
+                            <KeyRound className="h-3 w-3" aria-hidden="true" />
+                            Client Setup
                           </button>
                           <button
                             type="button"
                             onClick={() => {
                               setTargetEmail(mb.email);
                               setSourceEmail(mb.email);
-                              setTitanSyncOpen(true);
+                              setImapSyncOpen(true);
                             }}
                             className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-semibold text-slate-700 hover:bg-slate-50"
                           >
-                            <ArrowRightLeft className="h-3 w-3 text-indigo-600" />
-                            Pull from Titan
+                            <ArrowRightLeft
+                              className="h-3 w-3 text-indigo-600"
+                              aria-hidden="true"
+                            />
+                            Backup
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteMailboxTarget(mb)}
+                            aria-label={`Delete mailbox ${mb.email}`}
+                            className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50/70 px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100"
+                          >
+                            <Trash2 className="h-3 w-3" aria-hidden="true" />
+                            Delete
                           </button>
                         </div>
                       </td>
@@ -530,136 +714,158 @@ export function MailServerView({
           </div>
         </div>
 
-        {/* Outgoing Delivery Mode (Contabo Port 25 vs SMTP Relay) */}
-        <form
-          onSubmit={handleSaveDeliveryMode}
-          className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs lg:col-span-4"
-        >
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-slate-900">
-              Contabo Outbound Mail Delivery
-            </h3>
-            <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
-              Port 25 Open
-            </span>
-          </div>
-          <p className="text-xs text-slate-500">
-            Send directly from your Contabo VPS on Port 25 (with PTR rDNS{" "}
-            <code className="font-mono">{mailServer.ptrRecordHost}</code>), or
-            switch to an SMTP relay if a client&apos;s emails land in Gmail/Outlook
-            spam.
-          </p>
+        {/* Admin-Only: Outbound Delivery Mode */}
+        {role === "admin" && (
+          <form
+            onSubmit={handleSaveDeliveryMode}
+            className="space-y-4 rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs lg:col-span-4"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-slate-900">
+                Outbound Delivery Mode
+              </h2>
+              <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-semibold text-slate-700">
+                Admin Only
+              </span>
+            </div>
+            <p className="text-xs leading-relaxed text-slate-500">
+              Send outbound mail directly from this VPS (Port 25) or route
+              through an authenticated SMTP relay.
+            </p>
 
-          <div className="grid grid-cols-2 gap-2">
-            <button
-              type="button"
-              onClick={() => setDeliveryMode("direct")}
-              className={`rounded-xl border px-3 py-2.5 text-xs font-semibold transition ${
-                deliveryMode === "direct"
-                  ? "border-indigo-600 bg-indigo-50 text-indigo-700"
-                  : "border-slate-200 bg-white text-slate-700"
-              }`}
-            >
-              Direct (Port 25)
-            </button>
-            <button
-              type="button"
-              onClick={() => setDeliveryMode("relay")}
-              className={`rounded-xl border px-3 py-2.5 text-xs font-semibold transition ${
-                deliveryMode === "relay"
-                  ? "border-indigo-600 bg-indigo-50 text-indigo-700"
-                  : "border-slate-200 bg-white text-slate-700"
-              }`}
-            >
-              SMTP Relay Fallback
-            </button>
-          </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => setDeliveryMode("direct")}
+                className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                  deliveryMode === "direct"
+                    ? "border-indigo-600 bg-indigo-50 text-indigo-700"
+                    : "border-slate-200 bg-white text-slate-700"
+                }`}
+              >
+                Direct (Port 25)
+              </button>
+              <button
+                type="button"
+                onClick={() => setDeliveryMode("relay")}
+                className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                  deliveryMode === "relay"
+                    ? "border-indigo-600 bg-indigo-50 text-indigo-700"
+                    : "border-slate-200 bg-white text-slate-700"
+                }`}
+              >
+                SMTP Relay
+              </button>
+            </div>
 
-          {deliveryMode === "relay" && (
-            <div className="space-y-3 rounded-xl border border-slate-100 bg-slate-50 p-3.5">
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600">
-                  Relay Provider
-                </label>
-                <select
-                  value={relayProvider}
-                  onChange={(e) => {
-                    const p = e.target.value as typeof relayProvider;
-                    setRelayProvider(p);
-                    if (p === "brevo") setRelayHost("smtp-relay.brevo.com");
-                    if (p === "ses")
-                      setRelayHost("email-smtp.eu-central-1.amazonaws.com");
-                    if (p === "mailgun") setRelayHost("smtp.mailgun.org");
-                  }}
-                  className="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
-                >
-                  <option value="brevo">Brevo (300/day free tier)</option>
-                  <option value="ses">Amazon SES</option>
-                  <option value="mailgun">Mailgun</option>
-                  <option value="custom">Custom SMTP Relay</option>
-                </select>
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600">
-                  Relay Host &amp; Port
-                </label>
-                <div className="mt-1 flex gap-2">
+            {deliveryMode === "relay" && (
+              <div className="space-y-3 rounded-xl border border-slate-100 bg-slate-50 p-3.5">
+                <div>
+                  <label
+                    htmlFor="relay-provider"
+                    className="block text-[11px] font-semibold text-slate-600"
+                  >
+                    Relay Provider
+                  </label>
+                  <select
+                    id="relay-provider"
+                    value={relayProvider}
+                    onChange={(e) => {
+                      const p = e.target.value as typeof relayProvider;
+                      setRelayProvider(p);
+                      if (p === "brevo") setRelayHost("smtp-relay.brevo.com");
+                      if (p === "ses")
+                        setRelayHost("email-smtp.eu-central-1.amazonaws.com");
+                      if (p === "mailgun") setRelayHost("smtp.mailgun.org");
+                    }}
+                    className="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="brevo">Brevo</option>
+                    <option value="ses">Amazon SES</option>
+                    <option value="mailgun">Mailgun</option>
+                    <option value="custom">Custom SMTP Relay</option>
+                  </select>
+                </div>
+                <div>
+                  <label
+                    htmlFor="relay-host"
+                    className="block text-[11px] font-semibold text-slate-600"
+                  >
+                    Relay Host &amp; Port
+                  </label>
+                  <div className="mt-1 flex gap-2">
+                    <input
+                      id="relay-host"
+                      type="text"
+                      spellCheck={false}
+                      value={relayHost}
+                      onChange={(e) => setRelayHost(e.target.value)}
+                      className="block w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                    />
+                    <input
+                      aria-label="Relay Port"
+                      type="number"
+                      value={relayPort}
+                      onChange={(e) =>
+                        setRelayPort(Number(e.target.value) || 587)
+                      }
+                      className="block w-20 rounded-lg border border-slate-200 bg-white px-2 py-1.5 font-mono text-xs"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label
+                    htmlFor="relay-user"
+                    className="block text-[11px] font-semibold text-slate-600"
+                  >
+                    Relay Username / API Key
+                  </label>
                   <input
+                    id="relay-user"
                     type="text"
-                    value={relayHost}
-                    onChange={(e) => setRelayHost(e.target.value)}
-                    className="block w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
+                    spellCheck={false}
+                    value={relayUser}
+                    onChange={(e) => setRelayUser(e.target.value)}
+                    className="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
                   />
+                </div>
+                <div>
+                  <label
+                    htmlFor="relay-pass"
+                    className="block text-[11px] font-semibold text-slate-600"
+                  >
+                    Relay Password / Secret
+                  </label>
                   <input
-                    type="number"
-                    value={relayPort}
-                    onChange={(e) => setRelayPort(Number(e.target.value) || 587)}
-                    className="block w-20 rounded-lg border border-slate-200 bg-white px-2 py-1.5 font-mono text-xs"
+                    id="relay-pass"
+                    type="password"
+                    autoComplete="new-password"
+                    value={relayPass}
+                    onChange={(e) => setRelayPass(e.target.value)}
+                    placeholder="SMTP key or password"
+                    className="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
                   />
                 </div>
               </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600">
-                  Relay Username / API Key
-                </label>
-                <input
-                  type="text"
-                  value={relayUser}
-                  onChange={(e) => setRelayUser(e.target.value)}
-                  className="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-[11px] font-semibold text-slate-600">
-                  Relay SMTP Password / Secret
-                </label>
-                <input
-                  type="password"
-                  value={relayPass}
-                  onChange={(e) => setRelayPass(e.target.value)}
-                  placeholder="SMTP key or password"
-                  className="mt-1 block w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs"
-                />
-              </div>
-            </div>
-          )}
+            )}
 
-          <button
-            type="submit"
-            disabled={busy === "delivery"}
-            className="flex w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800"
-          >
-            <Send className="h-3.5 w-3.5" />
-            Save Outgoing Delivery Mode
-          </button>
-        </form>
+            <button
+              type="submit"
+              disabled={busy === "delivery"}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-slate-900 px-4 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+            >
+              <Send className="h-3.5 w-3.5" aria-hidden="true" />
+              Save Outbound Delivery Mode
+            </button>
+          </form>
+        )}
       </div>
 
-      {/* Titan Mail IMAP Backup Jobs Log */}
+      {/* IMAP Email Backup Jobs */}
       {mailServer.syncJobs.length > 0 && (
         <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
           <h2 className="text-base font-semibold text-slate-900">
-            Titan Mail / IMAP Backup Jobs ({mailServer.syncJobs.length})
+            IMAP Email Backup Jobs ({mailServer.syncJobs.length})
           </h2>
           <div className="mt-3 space-y-2">
             {mailServer.syncJobs.slice(0, 8).map((job) => (
@@ -669,17 +875,27 @@ export function MailServerView({
               >
                 <div className="flex items-center gap-2.5">
                   {job.status === "running" ? (
-                    <RefreshCw className="h-4 w-4 animate-spin text-indigo-600" />
+                    <RefreshCw
+                      className="h-4 w-4 animate-spin text-indigo-600"
+                      aria-hidden="true"
+                    />
                   ) : job.status === "completed" ? (
-                    <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                    <CheckCircle2
+                      className="h-4 w-4 text-emerald-600"
+                      aria-hidden="true"
+                    />
                   ) : (
-                    <Server className="h-4 w-4 text-rose-600" />
+                    <Server
+                      className="h-4 w-4 text-rose-600"
+                      aria-hidden="true"
+                    />
                   )}
                   <div>
                     <span className="font-mono font-semibold text-slate-900">
                       {job.sourceEmail}
                     </span>{" "}
-                    <span className="text-slate-500">({job.sourceHost})</span> →{" "}
+                    <span className="text-slate-500">({job.sourceHost})</span>{" "}
+                    →{" "}
                     <span className="font-mono font-semibold text-indigo-700">
                       {job.targetEmail}
                     </span>
@@ -693,14 +909,19 @@ export function MailServerView({
                 <div className="font-mono text-[11px] text-slate-600">
                   {job.status === "running" ? (
                     <span>
-                      Syncing {job.currentFolder || "INBOX"} • {job.messagesCopied.toLocaleString()}
-                      {job.totalMessages ? ` / ${job.totalMessages.toLocaleString()}` : ""} copied
+                      Syncing {job.currentFolder || "INBOX"} •{" "}
+                      {job.messagesCopied.toLocaleString()}
+                      {job.totalMessages
+                        ? ` / ${job.totalMessages.toLocaleString()}`
+                        : ""}{" "}
+                      copied
                     </span>
                   ) : job.status === "completed" ? (
                     <span>
                       {job.messagesCopied.toLocaleString()} copied
-                      {job.skippedExisting ? ` • ${job.skippedExisting.toLocaleString()} skipped` : ""}
-                      {job.foldersSynced ? ` • ${job.foldersSynced} folders` : ""}
+                      {job.skippedExisting
+                        ? ` • ${job.skippedExisting.toLocaleString()} skipped`
+                        : ""}
                     </span>
                   ) : (
                     <span className="font-semibold text-rose-700">Failed</span>
@@ -712,39 +933,25 @@ export function MailServerView({
         </div>
       )}
 
-      {/* Per-Domain Mail DNS Records (MX, SPF, DKIM 2048-bit, DMARC, Contabo PTR) */}
+      {/* Mail Domains, Webmail Launch & Mandatory 6-Record Mail DNS */}
       <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
-        <div className="flex flex-wrap items-center justify-between gap-4">
+        <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <h2 className="text-base font-semibold text-slate-900">
-              Mail DNS Records (MX, SPF, 2048-bit DKIM, DMARC &amp; Contabo rDNS)
+              Mail Domains &amp; Mandatory DNS (6 Records)
             </h2>
             <p className="mt-0.5 text-xs text-slate-500">
-              Only add these records if you want <strong>this VPS</strong> to
-              receive email for the domain instead of Titan Mail.
+              Configure <code className="font-mono">mail</code>,{" "}
+              <code className="font-mono">webmail</code>,{" "}
+              <code className="font-mono">MX</code>,{" "}
+              <code className="font-mono">SPF</code>,{" "}
+              <code className="font-mono">DKIM</code>, and{" "}
+              <code className="font-mono">DMARC</code>, then issue your Mail
+              &amp; Webmail SSL certificate.
             </p>
           </div>
+
           <div className="flex flex-wrap items-center gap-2">
-            {activeDomain && (
-              activeDomain.sslEnabled ? (
-                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-3 py-1 text-[11px] font-semibold text-emerald-700">
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  SSL Active ({activeDomain.mailHostname})
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  disabled={busy === `ssl_${activeDomain.id}`}
-                  onClick={() => void handleIssueMailSsl(activeDomain.id)}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100"
-                >
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  {busy === `ssl_${activeDomain.id}`
-                    ? "Issuing SSL..."
-                    : `Issue SSL (${activeDomain.mailHostname})`}
-                </button>
-              )
-            )}
             {mailServer.domains.map((d) => (
               <button
                 key={d.id}
@@ -762,6 +969,74 @@ export function MailServerView({
           </div>
         </div>
 
+        {activeDomain && (
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-4 py-3">
+            <div className="flex flex-wrap items-center gap-2.5 text-xs">
+              <span className="font-semibold text-slate-900">
+                {activeDomain.domain}
+              </span>
+              {activeWebmailSslReady ? (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                  <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                  Mail &amp; Webmail SSL Active
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-800">
+                  SSL Pending (Issue after pointing A records)
+                </span>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy === `ssl_${activeDomain.id}`}
+                onClick={() => void handleIssueMailSsl(activeDomain.id)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 transition hover:bg-emerald-100 disabled:opacity-60"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                {busy === `ssl_${activeDomain.id}`
+                  ? "Issuing SSL..."
+                  : activeWebmailSslReady
+                    ? "Re-Issue Mail & Webmail SSL"
+                    : "Issue Mail & Webmail SSL"}
+              </button>
+
+              {activeWebmailSslReady ? (
+                <a
+                  href={`https://${activeWebmailHost}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-indigo-500"
+                >
+                  Open Webmail
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  disabled
+                  title={`Issue Mail & Webmail SSL first to enable https://${activeWebmailHost}`}
+                  className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-100 px-3.5 py-1.5 text-xs font-semibold text-slate-400"
+                >
+                  Open Webmail
+                  <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setDeleteDomainTarget(activeDomain)}
+                aria-label={`Delete mail domain ${activeDomain.domain}`}
+                className="inline-flex items-center gap-1 rounded-xl border border-rose-200 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                Delete Domain
+              </button>
+            </div>
+          </div>
+        )}
+
         <div
           tabIndex={0}
           role="region"
@@ -771,42 +1046,59 @@ export function MailServerView({
           <table
             style={
               {
-                "--label-2": "Name",
-                "--label-3": "Value",
-                "--label-4": "Purpose",
-                "--label-5": "Copy",
+                "--label-2": '"Name"',
+                "--label-3": '"Value"',
+                "--label-4": '"Purpose"',
+                "--label-5": '"Copy"',
               } as React.CSSProperties
             }
           >
             <caption id="mail-dns-caption" className="sr-only">
-              Mail DNS records for {activeDomain?.domain}
+              Mandatory 6-record Mail DNS configuration
             </caption>
             <thead className="bg-slate-50 text-left text-[11px] font-semibold uppercase tracking-wider text-slate-500">
               <tr>
-                <th className="px-4 py-3">Type</th>
-                <th className="px-4 py-3">Name / Host</th>
-                <th className="px-4 py-3">Value</th>
-                <th className="px-4 py-3">Purpose</th>
-                <th className="px-4 py-3 text-right">Copy</th>
+                <th scope="col" className="px-4 py-3">
+                  Type
+                </th>
+                <th scope="col" className="px-4 py-3">
+                  Name / Host
+                </th>
+                <th scope="col" className="px-4 py-3">
+                  Value
+                </th>
+                <th scope="col" className="px-4 py-3">
+                  Purpose
+                </th>
+                <th scope="col" className="px-4 py-3 text-right">
+                  Copy
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 text-xs">
               {activeDnsRecords.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="px-6 py-10 text-center">
-                    <Globe className="mx-auto h-8 w-8 text-slate-300" />
-                    <p className="mt-2 text-xs font-bold text-slate-800">
-                      No mail domains attached yet
+                    <Globe
+                      className="mx-auto h-8 w-8 text-slate-300"
+                      aria-hidden="true"
+                    />
+                    <p className="mt-2 text-xs font-semibold text-slate-800">
+                      No mail domains added yet
                     </p>
                     <p className="mt-0.5 text-[11px] text-slate-500">
-                      Click &ldquo;Attach Mail Domain&rdquo; above to generate MX, SPF, and 2048-bit DKIM records.
+                      Click Add Mail Domain to generate the 6 mandatory mail &amp;
+                      webmail DNS records.
                     </p>
                   </td>
                 </tr>
               ) : (
                 activeDnsRecords.map((rec, i) => (
                   <tr key={`${rec.type}-${rec.name}-${i}`}>
-                    <th className="px-4 py-3 font-mono font-bold text-indigo-700">
+                    <th
+                      scope="row"
+                      className="px-4 py-3 font-mono font-bold text-indigo-700"
+                    >
                       {rec.type}
                     </th>
                     <td className="px-4 py-3 font-mono font-semibold text-slate-900">
@@ -824,11 +1116,15 @@ export function MailServerView({
                       >
                         {copiedKey === `mdns_${i}` ? (
                           <>
-                            <Check className="h-3 w-3 text-emerald-600" /> Copied
+                            <Check
+                              className="h-3 w-3 text-emerald-600"
+                              aria-hidden="true"
+                            />{" "}
+                            Copied
                           </>
                         ) : (
                           <>
-                            <Copy className="h-3 w-3" /> Copy
+                            <Copy className="h-3 w-3" aria-hidden="true" /> Copy
                           </>
                         )}
                       </button>
@@ -841,12 +1137,12 @@ export function MailServerView({
         </div>
       </div>
 
-      {/* Modal 1: Attach Mail Domain */}
+      {/* Modal 1: Add Mail Domain */}
       <NativeModalDialog
         open={addDomainOpen}
         onClose={() => setAddDomainOpen(false)}
-        title="Attach Domain to Mail Server"
-        subtitle="Generates a dedicated 2048-bit DKIM signing key and mail.<domain> configuration."
+        title="Add Mail Domain"
+        subtitle="Generates a 2048-bit DKIM signing key and prepares mail.<domain> & webmail.<domain>."
       >
         <form onSubmit={handleAddDomain} className="space-y-4">
           <div>
@@ -858,7 +1154,11 @@ export function MailServerView({
             </label>
             <input
               id="mail-new-domain"
+              name="domain"
               type="text"
+              spellCheck={false}
+              autoCapitalize="none"
+              autoCorrect="off"
               required
               placeholder="example.com"
               value={newDomainInput}
@@ -866,6 +1166,31 @@ export function MailServerView({
               className="mt-1.5 block w-full rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs"
             />
           </div>
+
+          {role === "admin" && users.length > 0 && (
+            <div>
+              <label
+                htmlFor="mail-domain-owner"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                Owner (Optional)
+              </label>
+              <select
+                id="mail-domain-owner"
+                value={newDomainOwnerId}
+                onChange={(e) => setNewDomainOwnerId(e.target.value)}
+                className="mt-1.5 block w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs"
+              >
+                <option value="">Admin (My Mail Domains)</option>
+                {users.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.name} ({u.email})
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
@@ -879,18 +1204,18 @@ export function MailServerView({
               disabled={busy === "add_domain"}
               className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
             >
-              {busy === "add_domain" ? "Adding..." : "Attach Domain"}
+              {busy === "add_domain" ? "Adding..." : "Add Mail Domain"}
             </button>
           </div>
         </form>
       </NativeModalDialog>
 
-      {/* Modal 2: Create Mailbox (me@example.com) */}
+      {/* Modal 2: Create Mailbox */}
       <NativeModalDialog
         open={createMailboxOpen}
         onClose={() => setCreateMailboxOpen(false)}
-        title="Create Client Mailbox (e.g. me@example.com)"
-        subtitle="Set the email address, password, and storage quota that your client will use."
+        title="Create Mailbox"
+        subtitle="Create a new email address for IMAP/SMTP apps and domain-locked webmail."
       >
         <form onSubmit={handleCreateMailbox} className="space-y-4">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -904,6 +1229,9 @@ export function MailServerView({
               <input
                 id="mb-local"
                 type="text"
+                spellCheck={false}
+                autoCapitalize="none"
+                autoCorrect="off"
                 required
                 placeholder="me"
                 value={mbLocalPart}
@@ -916,7 +1244,7 @@ export function MailServerView({
                 htmlFor="mb-domain"
                 className="block text-xs font-semibold text-slate-700"
               >
-                @ Domain
+                Domain
               </label>
               <select
                 id="mb-domain"
@@ -925,7 +1253,7 @@ export function MailServerView({
                 className="mt-1.5 block w-full rounded-xl border border-slate-200 bg-white px-3 py-2 font-mono text-xs"
               >
                 {mailServer.domains.length === 0 ? (
-                  <option value="">-- No domains attached yet (Attach one first) --</option>
+                  <option value="">-- Add a mail domain first --</option>
                 ) : (
                   mailServer.domains.map((d) => (
                     <option key={d.id} value={d.id}>
@@ -948,7 +1276,7 @@ export function MailServerView({
               <input
                 id="mb-display"
                 type="text"
-                placeholder="Client Name"
+                placeholder="Alex Morgan"
                 value={mbDisplayName}
                 onChange={(e) => setMbDisplayName(e.target.value)}
                 className="mt-1.5 block w-full rounded-xl border border-slate-200 px-3.5 py-2 text-xs"
@@ -959,11 +1287,12 @@ export function MailServerView({
                 htmlFor="mb-quota"
                 className="block text-xs font-semibold text-slate-700"
               >
-                Quota (MB)
+                Mailbox Quota (MB)
               </label>
               <input
                 id="mb-quota"
                 type="number"
+                min={50}
                 value={mbQuotaMb}
                 onChange={(e) => setMbQuotaMb(Number(e.target.value) || 5120)}
                 className="mt-1.5 block w-full rounded-xl border border-slate-200 px-3.5 py-2 text-xs"
@@ -976,13 +1305,15 @@ export function MailServerView({
               htmlFor="mb-pass"
               className="block text-xs font-semibold text-slate-700"
             >
-              Mailbox Password for Client
+              Mailbox Password
             </label>
             <input
               id="mb-pass"
-              type="text"
+              type="password"
+              autoComplete="new-password"
+              minLength={6}
               required
-              placeholder="Strong password for IMAP/SMTP & Webmail"
+              placeholder="Minimum 6 characters"
               value={mbPassword}
               onChange={(e) => setMbPassword(e.target.value)}
               className="mt-1.5 block w-full rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs"
@@ -999,40 +1330,57 @@ export function MailServerView({
             </button>
             <button
               type="submit"
-              disabled={busy === "create_mailbox"}
-              className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+              disabled={busy === "create_mailbox" || !mbDomainId}
+              className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-60"
             >
-              {busy === "create_mailbox"
-                ? "Creating Mailbox..."
-                : "Create Mailbox"}
+              {busy === "create_mailbox" ? "Creating..." : "Create Mailbox"}
             </button>
           </div>
         </form>
       </NativeModalDialog>
 
-      {/* Modal 3: One-Click Titan Mail / External IMAP Sync */}
+      {/* Modal 3: IMAP Email Backup (Titan / Custom IMAP) */}
       <NativeModalDialog
-        open={titanSyncOpen}
-        onClose={() => setTitanSyncOpen(false)}
-        title="Backup & Copy Emails from Titan Mail (IMAP SSL)"
-        subtitle="Connects to imap.titan.email (port 993 SSL) and copies all folders, attachments, and read states into your WPCloud Maildir mailbox."
+        open={imapSyncOpen}
+        onClose={() => setImapSyncOpen(false)}
+        title="IMAP Email Backup (Titan / External IMAP)"
+        subtitle="Copies folders, messages, and attachments from an existing IMAP mailbox into WPCloud."
       >
-        <form onSubmit={handleTitanSync} className="space-y-4">
-          <div>
-            <label
-              htmlFor="sync-host"
-              className="block text-xs font-semibold text-slate-700"
-            >
-              Source IMAP Server (Titan Mail Default)
-            </label>
-            <input
-              id="sync-host"
-              type="text"
-              required
-              value={sourceHost}
-              onChange={(e) => setSourceHost(e.target.value)}
-              className="mt-1.5 block w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-xs"
-            />
+        <form onSubmit={handleImapSync} className="space-y-4">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <div className="sm:col-span-2">
+              <label
+                htmlFor="sync-host"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                Source IMAP Host
+              </label>
+              <input
+                id="sync-host"
+                type="text"
+                spellCheck={false}
+                required
+                value={sourceHost}
+                onChange={(e) => setSourceHost(e.target.value)}
+                className="mt-1.5 block w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-xs"
+              />
+            </div>
+            <div>
+              <label
+                htmlFor="sync-port"
+                className="block text-xs font-semibold text-slate-700"
+              >
+                IMAP Port
+              </label>
+              <input
+                id="sync-port"
+                type="number"
+                required
+                value={sourcePort}
+                onChange={(e) => setSourcePort(Number(e.target.value) || 993)}
+                className="mt-1.5 block w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 font-mono text-xs"
+              />
+            </div>
           </div>
 
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1041,11 +1389,12 @@ export function MailServerView({
                 htmlFor="sync-src-email"
                 className="block text-xs font-semibold text-slate-700"
               >
-                Titan Email Address
+                Source Email
               </label>
               <input
                 id="sync-src-email"
                 type="email"
+                spellCheck={false}
                 required
                 placeholder="me@example.com"
                 value={sourceEmail}
@@ -1058,13 +1407,14 @@ export function MailServerView({
                 htmlFor="sync-src-pass"
                 className="block text-xs font-semibold text-slate-700"
               >
-                Titan Email Password
+                Source Password
               </label>
               <input
                 id="sync-src-pass"
                 type="password"
+                autoComplete="current-password"
                 required
-                placeholder="Titan mailbox password"
+                placeholder="IMAP password"
                 value={sourcePassword}
                 onChange={(e) => setSourcePassword(e.target.value)}
                 className="mt-1.5 block w-full rounded-xl border border-slate-200 px-3.5 py-2 font-mono text-xs"
@@ -1077,7 +1427,7 @@ export function MailServerView({
               htmlFor="sync-target"
               className="block text-xs font-semibold text-slate-700"
             >
-              Target WPCloud Mailbox (Destination for Backup)
+              Target WPCloud Mailbox
             </label>
             <select
               id="sync-target"
@@ -1086,7 +1436,7 @@ export function MailServerView({
               className="mt-1.5 block w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 font-mono text-xs"
             >
               {mailServer.mailboxes.length === 0 ? (
-                <option value="">-- No local mailbox created yet (Create one first) --</option>
+                <option value="">-- Create a local mailbox first --</option>
               ) : (
                 mailServer.mailboxes.map((mb) => (
                   <option key={mb.id} value={mb.email}>
@@ -1100,86 +1450,65 @@ export function MailServerView({
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
-              onClick={() => setTitanSyncOpen(false)}
+              onClick={() => setImapSyncOpen(false)}
               className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-semibold text-slate-700"
             >
               Cancel
             </button>
             <button
               type="submit"
-              disabled={busy === "titan_sync"}
-              className="rounded-xl bg-amber-600 px-4 py-2 text-xs font-semibold text-white hover:bg-amber-500"
+              disabled={busy === "titan_sync" || !targetEmail}
+              className="rounded-xl bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-60"
             >
-              {busy === "titan_sync"
-                ? "Connecting to Titan IMAP..."
-                : "Start Titan Mail Backup"}
+              {busy === "titan_sync" ? "Starting Backup..." : "Start IMAP Backup"}
             </button>
           </div>
         </form>
       </NativeModalDialog>
 
-      {/* Modal 4: Connect Gmail, Outlook, Apple Mail, Thunderbird (IMAP / POP3 / SMTP) */}
+      {/* Modal 4: Client Setup (.mobileconfig / IMAP) */}
       <NativeModalDialog
         open={Boolean(clientSetupMailbox)}
         onClose={() => setClientSetupMailbox(null)}
-        title={`Connect ${clientSetupMailbox?.email || "Mailbox"} to Gmail or Mail Apps`}
-        subtitle="Use these settings in Gmail, Apple Mail, Outlook, Thunderbird, iPhone, or Android."
+        title={`Client Setup — ${clientSetupMailbox?.email || "Mailbox"}`}
+        subtitle="Configure Apple Mail, Gmail, Outlook, or Thunderbird."
         maxWidthClass="max-w-2xl"
       >
         {clientSetupMailbox && (() => {
           const dom = mailServer.domains.find(
             (d) => d.id === clientSetupMailbox.domainId
           );
-          const mailHost = dom?.mailHostname || `mail.${clientSetupMailbox.domain}`;
+          const mailHost =
+            dom?.mailHostname || `mail.${clientSetupMailbox.domain}`;
+          const webmailHost =
+            dom?.webmailHostname || `webmail.${clientSetupMailbox.domain}`;
           const hasSsl = Boolean(dom?.sslEnabled);
 
           return (
             <div className="space-y-4 text-xs">
-              {/* Server & SSL Readiness Checklist */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 space-y-2">
-                <div className="font-semibold text-slate-800">
-                  Server Readiness for Gmail &amp; External Mail Apps
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                <div className="text-slate-600">
+                  Mail SSL on <code className="font-mono">{mailHost}</code>:{" "}
+                  <strong
+                    className={hasSsl ? "text-emerald-700" : "text-amber-800"}
+                  >
+                    {hasSsl ? "Active" : "Pending"}
+                  </strong>
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-slate-600">
-                    1. Mail Server (Dovecot IMAP/POP3 + Postfix SMTP):{" "}
-                    <strong className={mailServer.installed ? "text-emerald-700" : "text-amber-700"}>
-                      {mailServer.installed ? "Running" : "Not Installed"}
-                    </strong>
-                  </span>
-                  {!mailServer.installed && (
-                    <button
-                      type="button"
-                      disabled={busy === "setup_mail"}
-                      onClick={() => void handleSetupMailStack()}
-                      className="rounded-lg bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-500"
-                    >
-                      {busy === "setup_mail" ? "Installing..." : "Setup IMAP/SMTP Server"}
-                    </button>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-slate-600">
-                    2. Trusted Let&apos;s Encrypt SSL on{" "}
-                    <code className="font-mono">{mailHost}</code>:{" "}
-                    <strong className={hasSsl ? "text-emerald-700" : "text-amber-700"}>
-                      {hasSsl ? "Active" : "Self-Signed (Required for Gmail)"}
-                    </strong>
-                  </span>
-                  {dom && !hasSsl && (
-                    <button
-                      type="button"
-                      disabled={busy === `ssl_${dom.id}`}
-                      onClick={() => void handleIssueMailSsl(dom.id)}
-                      className="rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500"
-                    >
-                      {busy === `ssl_${dom.id}` ? "Issuing SSL..." : "Issue Mail SSL"}
-                    </button>
-                  )}
-                </div>
+                {dom && !hasSsl && (
+                  <button
+                    type="button"
+                    disabled={busy === `ssl_${dom.id}`}
+                    onClick={() => void handleIssueMailSsl(dom.id)}
+                    className="rounded-lg bg-indigo-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500"
+                  >
+                    {busy === `ssl_${dom.id}`
+                      ? "Issuing SSL..."
+                      : "Issue Mail & Webmail SSL"}
+                  </button>
+                )}
               </div>
 
-              {/* Tabs: IMAP Apps vs Gmail Web */}
               <div className="grid grid-cols-2 gap-2">
                 <button
                   type="button"
@@ -1190,7 +1519,7 @@ export function MailServerView({
                       : "border-slate-200 bg-white text-slate-700"
                   }`}
                 >
-                  IMAP + SMTP (Gmail App, Apple Mail, Outlook)
+                  IMAP + SMTP &amp; Apple Mail
                 </button>
                 <button
                   type="button"
@@ -1201,22 +1530,30 @@ export function MailServerView({
                       : "border-slate-200 bg-white text-slate-700"
                   }`}
                 >
-                  Gmail Web (mail.google.com)
+                  Gmail Web &amp; Browser Webmail
                 </button>
               </div>
 
               {clientSetupTab === "imap" ? (
                 <div className="space-y-3">
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="rounded-xl border border-slate-200 p-3.5 space-y-2">
-                      <div className="font-bold text-slate-900">Incoming Mail (IMAP)</div>
+                    <div className="space-y-2 rounded-xl border border-slate-200 p-3.5">
+                      <div className="font-bold text-slate-900">
+                        Incoming (IMAP)
+                      </div>
                       {[
-                        { label: "Server / Host", val: mailHost, k: "imap_host" },
-                        { label: "Port", val: "993", k: "imap_port" },
-                        { label: "Security", val: "SSL / TLS", k: "imap_sec" },
-                        { label: "Username", val: clientSetupMailbox.email, k: "imap_user" },
+                        { label: "Host", val: mailHost, k: "imap_host" },
+                        { label: "Port", val: "993 (SSL/TLS)", k: "imap_port" },
+                        {
+                          label: "Username",
+                          val: clientSetupMailbox.email,
+                          k: "imap_user",
+                        },
                       ].map((row) => (
-                        <div key={row.k} className="flex items-center justify-between gap-2">
+                        <div
+                          key={row.k}
+                          className="flex items-center justify-between gap-2"
+                        >
                           <span className="text-slate-500">{row.label}:</span>
                           <button
                             type="button"
@@ -1225,24 +1562,42 @@ export function MailServerView({
                           >
                             {row.val}
                             {copiedKey === row.k ? (
-                              <Check className="h-3 w-3 text-emerald-600" />
+                              <Check
+                                className="h-3 w-3 text-emerald-600"
+                                aria-hidden="true"
+                              />
                             ) : (
-                              <Copy className="h-3 w-3 text-slate-400" />
+                              <Copy
+                                className="h-3 w-3 text-slate-400"
+                                aria-hidden="true"
+                              />
                             )}
                           </button>
                         </div>
                       ))}
                     </div>
 
-                    <div className="rounded-xl border border-slate-200 p-3.5 space-y-2">
-                      <div className="font-bold text-slate-900">Outgoing Mail (SMTP)</div>
+                    <div className="space-y-2 rounded-xl border border-slate-200 p-3.5">
+                      <div className="font-bold text-slate-900">
+                        Outgoing (SMTP)
+                      </div>
                       {[
-                        { label: "Server / Host", val: mailHost, k: "smtp_host" },
-                        { label: "Port (TLS / SSL)", val: "587 (or 465 SSL)", k: "smtp_port" },
-                        { label: "Auth Required", val: "Yes (Same password)", k: "smtp_auth" },
-                        { label: "Username", val: clientSetupMailbox.email, k: "smtp_user" },
+                        { label: "Host", val: mailHost, k: "smtp_host" },
+                        {
+                          label: "Port",
+                          val: "587 (STARTTLS) / 465 (SSL)",
+                          k: "smtp_port",
+                        },
+                        {
+                          label: "Username",
+                          val: clientSetupMailbox.email,
+                          k: "smtp_user",
+                        },
                       ].map((row) => (
-                        <div key={row.k} className="flex items-center justify-between gap-2">
+                        <div
+                          key={row.k}
+                          className="flex items-center justify-between gap-2"
+                        >
                           <span className="text-slate-500">{row.label}:</span>
                           <button
                             type="button"
@@ -1251,9 +1606,15 @@ export function MailServerView({
                           >
                             {row.val}
                             {copiedKey === row.k ? (
-                              <Check className="h-3 w-3 text-emerald-600" />
+                              <Check
+                                className="h-3 w-3 text-emerald-600"
+                                aria-hidden="true"
+                              />
                             ) : (
-                              <Copy className="h-3 w-3 text-slate-400" />
+                              <Copy
+                                className="h-3 w-3 text-slate-400"
+                                aria-hidden="true"
+                              />
                             )}
                           </button>
                         </div>
@@ -1263,7 +1624,7 @@ export function MailServerView({
 
                   <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-100 bg-indigo-50/70 px-4 py-3">
                     <div className="text-[11px] text-indigo-900">
-                      Using <strong>Mac / iPhone / iPad</strong>? Download a 1-click Apple Mail configuration profile:
+                      Apple Mail (macOS / iOS): download the automatic profile:
                     </div>
                     <a
                       href={`/api/mail?action=mobileconfig&mailboxId=${encodeURIComponent(
@@ -1277,54 +1638,23 @@ export function MailServerView({
                 </div>
               ) : (
                 <div className="space-y-3 rounded-xl border border-slate-200 p-4 text-xs leading-relaxed text-slate-700">
+                  <div>
+                    <span className="font-semibold text-slate-900">
+                      Domain Webmail URL:
+                    </span>{" "}
+                    <code className="font-mono text-indigo-700">
+                      https://{webmailHost}
+                    </code>
+                  </div>
                   <p className="text-[11px] text-slate-500">
-                    Note: Gmail&apos;s desktop web UI uses <strong>POP3 (995 SSL)</strong> for{" "}
-                    <em>Check mail from other accounts</em> and <strong>SMTP (465 SSL / 587 TLS)</strong> for{" "}
-                    <em>Send mail as</em>. (Gmail Android/iOS mobile apps support IMAP 993 directly.)
+                    For Gmail desktop web (&ldquo;Check mail from other
+                    accounts&rdquo;), use POP3 server{" "}
+                    <code className="font-mono">{mailHost}</code> port{" "}
+                    <code className="font-mono">995</code> (SSL) and SMTP{" "}
+                    <code className="font-mono">{mailHost}</code> port{" "}
+                    <code className="font-mono">465</code> (SSL) or{" "}
+                    <code className="font-mono">587</code> (TLS).
                   </p>
-                  <div>
-                    <div className="font-bold text-slate-900">
-                      Step A — Receive emails inside Gmail Web:
-                    </div>
-                    <ol className="mt-1 list-decimal space-y-1 pl-5">
-                      <li>
-                        Open Gmail → <strong>Settings (gear) → See all settings → Accounts and Import</strong>.
-                      </li>
-                      <li>
-                        Under <strong>Check mail from other accounts</strong>, click{" "}
-                        <strong>Add a mail account</strong> and enter{" "}
-                        <code className="font-mono font-semibold">{clientSetupMailbox.email}</code>.
-                      </li>
-                      <li>
-                        Select <strong>Import emails from my other account (POP3)</strong>.
-                      </li>
-                      <li>
-                        POP Server: <code className="font-mono font-semibold">{mailHost}</code> • Port:{" "}
-                        <code className="font-mono font-semibold">995</code> • Check{" "}
-                        <strong>Always use a secure connection (SSL)</strong>.
-                      </li>
-                    </ol>
-                  </div>
-                  <div>
-                    <div className="font-bold text-slate-900">
-                      Step B — Send emails as {clientSetupMailbox.email}:
-                    </div>
-                    <ol className="mt-1 list-decimal space-y-1 pl-5">
-                      <li>
-                        Under <strong>Send mail as</strong>, click{" "}
-                        <strong>Add another email address</strong>.
-                      </li>
-                      <li>
-                        SMTP Server: <code className="font-mono font-semibold">{mailHost}</code> • Port:{" "}
-                        <code className="font-mono font-semibold">465</code> (SSL) or{" "}
-                        <code className="font-mono font-semibold">587</code> (TLS).
-                      </li>
-                      <li>
-                        Username: <code className="font-mono font-semibold">{clientSetupMailbox.email}</code> •
-                        Password: your WPCloud mailbox password.
-                      </li>
-                    </ol>
-                  </div>
                 </div>
               )}
 
@@ -1341,7 +1671,94 @@ export function MailServerView({
           );
         })()}
       </NativeModalDialog>
+
+      {/* Modal 5: Delete Mailbox Confirmation */}
+      <NativeModalDialog
+        open={Boolean(deleteMailboxTarget)}
+        onClose={() => setDeleteMailboxTarget(null)}
+        title={`Delete mailbox ${deleteMailboxTarget?.email || ""}?`}
+        subtitle="Removes the Dovecot account and Maildir files, reclaiming storage immediately."
+      >
+        {deleteMailboxTarget && (
+          <div className="space-y-4">
+            <div className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs text-rose-900">
+              <AlertTriangle
+                className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                aria-hidden="true"
+              />
+              <span>
+                All stored emails inside{" "}
+                <strong className="font-mono">
+                  {deleteMailboxTarget.email}
+                </strong>{" "}
+                will be permanently deleted.
+              </span>
+            </div>
+            <div className="flex justify-end gap-2.5">
+              <button
+                type="button"
+                autoFocus
+                onClick={() => setDeleteMailboxTarget(null)}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busy === "delete_mailbox"}
+                onClick={() => void handleConfirmDeleteMailbox()}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-60"
+              >
+                {busy === "delete_mailbox" ? "Deleting..." : "Delete Mailbox"}
+              </button>
+            </div>
+          </div>
+        )}
+      </NativeModalDialog>
+
+      {/* Modal 6: Delete Mail Domain Confirmation */}
+      <NativeModalDialog
+        open={Boolean(deleteDomainTarget)}
+        onClose={() => setDeleteDomainTarget(null)}
+        title={`Delete mail domain ${deleteDomainTarget?.domain || ""}?`}
+        subtitle="Removes the mail domain, DKIM keys, webmail vhost, and any mailboxes on this domain."
+      >
+        {deleteDomainTarget && (
+          <div className="space-y-4">
+            <div className="flex items-start gap-2.5 rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs text-rose-900">
+              <AlertTriangle
+                className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                aria-hidden="true"
+              />
+              <span>
+                Deleting{" "}
+                <strong className="font-mono">{deleteDomainTarget.domain}</strong>{" "}
+                removes all mailboxes and stored mail files under this domain.
+              </span>
+            </div>
+            <div className="flex justify-end gap-2.5">
+              <button
+                type="button"
+                autoFocus
+                onClick={() => setDeleteDomainTarget(null)}
+                className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-semibold text-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={busy === "delete_domain"}
+                onClick={() => void handleConfirmDeleteDomain()}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500 disabled:opacity-60"
+              >
+                {busy === "delete_domain"
+                  ? "Deleting..."
+                  : "Delete Mail Domain"}
+              </button>
+            </div>
+          </div>
+        )}
+      </NativeModalDialog>
     </div>
   );
 }
-

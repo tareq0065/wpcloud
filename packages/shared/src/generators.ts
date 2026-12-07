@@ -44,6 +44,111 @@ export function generateNginxMasterInclude(wpcloudRoot = "/opt/wpcloud"): string
 }
 
 /**
+ * Generates a calm, self-contained HTML maintenance page served with HTTP 503
+ * when a customer exceeds storage limits or a site is placed in maintenance mode.
+ */
+export function generateMaintenanceHtml(): string {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>503 Service Temporarily Unavailable</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f8fafc;
+      color: #0f172a;
+      padding: 24px;
+    }
+    main {
+      max-width: 480px;
+      width: 100%;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 16px;
+      padding: 32px;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.06);
+      text-align: center;
+    }
+    .badge {
+      display: inline-block;
+      font-size: 12px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #b45309;
+      background: #fef3c7;
+      border: 1px solid #fde68a;
+      border-radius: 999px;
+      padding: 4px 12px;
+      margin-bottom: 16px;
+    }
+    h1 {
+      margin: 0 0 12px;
+      font-size: 22px;
+      line-height: 1.3;
+    }
+    p {
+      margin: 0;
+      font-size: 15px;
+      line-height: 1.6;
+      color: #475569;
+    }
+    @media (prefers-color-scheme: dark) {
+      body { background: #0f172a; color: #f8fafc; }
+      main { background: #1e293b; border-color: #334155; }
+      .badge { background: #451a03; color: #fcd34d; border-color: #78350f; }
+      p { color: #cbd5e1; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="badge">HTTP 503 &middot; Maintenance</div>
+    <h1>Service Temporarily Unavailable</h1>
+    <p>This website is temporarily offline for maintenance. Please check back shortly.</p>
+  </main>
+</body>
+</html>
+`;
+}
+
+function buildSslServerLines(sslCert: string, sslKey: string): string[] {
+  return [
+    `    listen 443 ssl http2;`,
+    `    listen [::]:443 ssl http2;`,
+    `    ssl_certificate ${sslCert};`,
+    `    ssl_certificate_key ${sslKey};`,
+    `    ssl_protocols TLSv1.2 TLSv1.3;`,
+    `    ssl_prefer_server_ciphers on;`,
+    `    ssl_session_cache shared:WPCloudSSL:10m;`,
+    `    ssl_session_timeout 1d;`,
+  ];
+}
+
+function buildSecurityHeaderLines(sslEnabled: boolean, enableHsts: boolean): string[] {
+  const headers = [
+    `    # Security headers`,
+    `    add_header X-Frame-Options "SAMEORIGIN" always;`,
+    `    add_header X-Content-Type-Options "nosniff" always;`,
+    `    add_header Referrer-Policy "strict-origin-when-cross-origin" always;`,
+  ];
+  if (sslEnabled && enableHsts) {
+    headers.push(
+      `    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;`
+    );
+  }
+  return headers;
+}
+
+/**
  * Generates the automated nginx vhost configuration for a WordPress site.
  * Users never write this by hand; they choose options in the UI and WPCloud renders,
  * validates with `nginx -t`, and reloads nginx with automatic rollback on failure.
@@ -56,12 +161,15 @@ export function generateNginxSiteConfig(params: {
   sslCertPath?: string;
   sslKeyPath?: string;
   previewPort?: number;
+  maintenanceMode?: boolean;
+  maintenanceHtmlPath?: string;
   options: NginxSiteOptions;
 }): string {
   const {
     domain,
     wpcloudRoot = "/opt/wpcloud",
     sslEnabled,
+    maintenanceMode = false,
     options,
   } = params;
 
@@ -69,6 +177,8 @@ export function generateNginxSiteConfig(params: {
   const publicDir = `${siteDir}/public`;
   const logsDir = `${siteDir}/logs`;
   const phpSocket = `/run/php/wpcloud-${domain}.sock`;
+  const maintenanceHtmlPath =
+    params.maintenanceHtmlPath || `${wpcloudRoot}/nginx/snippets/maintenance.html`;
 
   const sslCert =
     params.sslCertPath || `/etc/letsencrypt/live/${domain}/fullchain.pem`;
@@ -81,10 +191,14 @@ export function generateNginxSiteConfig(params: {
     options.canonicalHost === "www" && options.includeWww ? wwwDomain : domain;
   const nonCanonicalHost =
     options.canonicalHost === "www" && options.includeWww ? domain : wwwDomain;
+  const primaryServerName =
+    options.includeWww && options.canonicalHost !== "none"
+      ? canonicalTarget
+      : serverNames;
 
   const lines: string[] = [
     `# ============================================================================`,
-    `# WPCloud Automated Nginx Config for: ${domain}`,
+    `# WPCloud Automated Nginx Config for: ${domain}${maintenanceMode ? " (MAINTENANCE MODE)" : ""}`,
     `# File: ${wpcloudRoot}/nginx/sites/${domain}.conf`,
     `# Generated automatically from UI settings — tested with \`nginx -t\` before reload`,
     `# ============================================================================`,
@@ -127,7 +241,7 @@ export function generateNginxSiteConfig(params: {
       `server {`,
       `    listen 80;`,
       `    listen [::]:80;`,
-      `    server_name ${ options.includeWww && options.canonicalHost !== "none" ? canonicalTarget : serverNames };`,
+      `    server_name ${primaryServerName};`,
       ``,
       `    location ^~ /.well-known/acme-challenge/ {`,
       `        root ${publicDir};`,
@@ -142,28 +256,49 @@ export function generateNginxSiteConfig(params: {
     );
   }
 
-  // Primary WordPress server block
+  // Primary server block (shared listeners & TLS config)
   lines.push(`server {`);
   if (!sslEnabled || !options.httpsRedirect) {
     lines.push(`    listen 80;`, `    listen [::]:80;`);
   }
   if (sslEnabled) {
-    lines.push(
-      `    listen 443 ssl http2;`,
-      `    listen [::]:443 ssl http2;`,
-      `    ssl_certificate ${sslCert};`,
-      `    ssl_certificate_key ${sslKey};`,
-      `    ssl_protocols TLSv1.2 TLSv1.3;`,
-      `    ssl_prefer_server_ciphers on;`,
-      `    ssl_session_cache shared:WPCloudSSL:10m;`,
-      `    ssl_session_timeout 1d;`
-    );
+    lines.push(...buildSslServerLines(sslCert, sslKey));
   }
 
-  const primaryServerName =
-    options.includeWww && options.canonicalHost !== "none"
-      ? canonicalTarget
-      : serverNames;
+  if (maintenanceMode) {
+    lines.push(
+      `    server_name ${primaryServerName};`,
+      `    autoindex off;`,
+      ``,
+      `    access_log ${logsDir}/access.log;`,
+      `    error_log ${logsDir}/error.log warn;`,
+      ``,
+      ...buildSecurityHeaderLines(sslEnabled, options.enableHsts),
+      ``,
+      `    # Let's Encrypt Webroot Challenge remains open during maintenance mode`,
+      `    location ^~ /.well-known/acme-challenge/ {`,
+      `        root ${publicDir};`,
+      `        allow all;`,
+      `        default_type "text/plain";`,
+      `    }`,
+      ``,
+      `    error_page 503 /__wpcloud_maintenance.html;`,
+      `    location = /__wpcloud_maintenance.html {`,
+      `        alias ${maintenanceHtmlPath};`,
+      `        internal;`,
+      `        add_header Retry-After "3600" always;`,
+      `        add_header Cache-Control "no-store, no-cache, must-revalidate" always;`,
+      `        add_header X-Robots-Tag "noindex, nofollow" always;`,
+      `    }`,
+      ``,
+      `    location / {`,
+      `        return 503;`,
+      `    }`,
+      `}`,
+      ``
+    );
+    return lines.join("\n");
+  }
 
   lines.push(
     `    server_name ${primaryServerName};`,
@@ -179,18 +314,7 @@ export function generateNginxSiteConfig(params: {
   );
 
   // Security headers
-  lines.push(
-    `    # Security headers`,
-    `    add_header X-Frame-Options "SAMEORIGIN" always;`,
-    `    add_header X-Content-Type-Options "nosniff" always;`,
-    `    add_header Referrer-Policy "strict-origin-when-cross-origin" always;`
-  );
-  if (sslEnabled && options.enableHsts) {
-    lines.push(
-      `    add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;`
-    );
-  }
-  lines.push(``);
+  lines.push(...buildSecurityHeaderLines(sslEnabled, options.enableHsts), ``);
 
   if (options.enableGzip) {
     lines.push(
@@ -561,25 +685,126 @@ if ($is_preview) {
 }
 
 /**
- * Generates DNS records table for pointing a domain to the VPS while protecting existing email records.
+ * Generates an Nginx reverse proxy vhost for either the Admin Panel or Customer Portal subdomain.
+ * Port 80 serves ACME challenges and returns 404 until Let's Encrypt SSL is ready so panel login
+ * is never exposed over plain HTTP.
+ */
+export function generatePanelNginxConfig(params: {
+  domain: string;
+  surface: "admin" | "portal";
+  panelPort: number;
+  wpcloudRoot?: string;
+  sslEnabled: boolean;
+}): string {
+  const {
+    domain,
+    surface,
+    panelPort,
+    wpcloudRoot = "/opt/wpcloud",
+    sslEnabled,
+  } = params;
+  const acmeWebroot = `${wpcloudRoot}/ssl/acme-webroot`;
+  const adminerDir = `${wpcloudRoot}/adminer`;
+  const sslCert = `/etc/letsencrypt/live/${domain}/fullchain.pem`;
+  const sslKey = `/etc/letsencrypt/live/${domain}/privkey.pem`;
+  const surfaceLabel = surface === "admin" ? "Admin Panel" : "Customer Portal";
+
+  const lines: string[] = [
+    `# ============================================================================`,
+    `# WPCloud ${surfaceLabel} Nginx Proxy (${domain})`,
+    `# Surface header enforced by Nginx: X-WPCloud-Surface = "${surface}"`,
+    `# ============================================================================`,
+    `server {`,
+    `    listen 80;`,
+    `    listen [::]:80;`,
+    `    server_name ${domain};`,
+    ``,
+    `    location ^~ /.well-known/acme-challenge/ {`,
+    `        root ${acmeWebroot};`,
+    `        default_type "text/plain";`,
+    `        allow all;`,
+    `    }`,
+    ``,
+    `    location / {`,
+    ...(sslEnabled
+      ? [`        return 301 https://${domain}$request_uri;`]
+      : [`        return 404;`]),
+    `    }`,
+    `}`,
+    ``,
+  ];
+
+  if (!sslEnabled) {
+    return lines.join("\n");
+  }
+
+  lines.push(
+    `server {`,
+    ...buildSslServerLines(sslCert, sslKey),
+    `    server_name ${domain};`,
+    `    client_max_body_size 128M;`,
+    ``,
+    ...buildSecurityHeaderLines(true, true),
+    ``,
+    `    location ^~ /.well-known/acme-challenge/ {`,
+    `        root ${acmeWebroot};`,
+    `        default_type "text/plain";`,
+    `        allow all;`,
+    `    }`,
+    ``,
+    `    # HTTPS Adminer database manager (avoids exposing plain HTTP :7071)`,
+    `    location = /adminer {`,
+    `        return 301 /adminer/;`,
+    `    }`,
+    ``,
+    `    location ^~ /adminer/ {`,
+    `        include fastcgi_params;`,
+    `        fastcgi_pass unix:/run/php/php8.3-fpm.sock;`,
+    `        fastcgi_param SCRIPT_FILENAME ${adminerDir}/index.php;`,
+    `        fastcgi_param SCRIPT_NAME /adminer/index.php;`,
+    `    }`,
+    ``,
+    `    location / {`,
+    `        proxy_pass http://127.0.0.1:${panelPort};`,
+    `        proxy_http_version 1.1;`,
+    `        proxy_set_header Host $host;`,
+    `        proxy_set_header X-Real-IP $remote_addr;`,
+    `        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`,
+    `        proxy_set_header X-Forwarded-Proto https;`,
+    `        proxy_set_header Upgrade $http_upgrade;`,
+    `        proxy_set_header Connection "upgrade";`,
+    `        proxy_set_header X-WPCloud-Surface "${surface}";`,
+    `        proxy_set_header X-WPCloud-Webmail-Domain "";`,
+    `        proxy_read_timeout 300s;`,
+    `    }`,
+    `}`,
+    ``
+  );
+
+  return lines.join("\n");
+}
+
+/**
+ * Generates mandatory-only DNS records for pointing a WordPress domain to the VPS.
+ * Existing external email (MX/SPF) records are kept separate and never mixed into required DNS.
  */
 export function buildSiteDnsInstructions(params: {
   domain: string;
   vpsIpv4: string;
   vpsIpv6?: string;
   includeWww: boolean;
-  canonicalHost: string;
+  canonicalHost?: string;
   existingMx?: string[];
   existingSpf?: string;
 }): DnsRecordInstruction[] {
-  const { domain, vpsIpv4, vpsIpv6, includeWww } = params;
+  const { domain, vpsIpv4, includeWww } = params;
   const records: DnsRecordInstruction[] = [
     {
       type: "A",
       name: "@",
       value: vpsIpv4,
       ttl: 300,
-      purpose: `Points bare domain (${domain}) to your Ubuntu VPS`,
+      purpose: `Points ${domain} to your VPS`,
     },
   ];
 
@@ -589,41 +814,7 @@ export function buildSiteDnsInstructions(params: {
       name: "www",
       value: domain,
       ttl: 300,
-      purpose: `Points www.${domain} to ${domain} (or use an A record -> ${vpsIpv4})`,
-    });
-  }
-
-  if (vpsIpv6 && vpsIpv6.trim().length > 0) {
-    records.push({
-      type: "AAAA",
-      name: "@",
-      value: vpsIpv6,
-      ttl: 300,
-      purpose: "IPv6 address for your Ubuntu VPS (optional)",
-    });
-  }
-
-  if (params.existingMx && params.existingMx.length > 0) {
-    for (const mx of params.existingMx) {
-      records.push({
-        type: "MX",
-        name: "@",
-        value: mx,
-        ttl: 3600,
-        purpose: "KEEP UNCHANGED — preserves your existing email delivery (e.g. Titan Mail)",
-        status: "protected",
-      });
-    }
-  }
-
-  if (params.existingSpf) {
-    records.push({
-      type: "TXT",
-      name: "@",
-      value: params.existingSpf,
-      ttl: 3600,
-      purpose: "KEEP UNCHANGED — preserves existing SPF authorization for your email provider",
-      status: "protected",
+      purpose: `Points www.${domain} to ${domain}`,
     });
   }
 
@@ -631,72 +822,82 @@ export function buildSiteDnsInstructions(params: {
 }
 
 /**
- * Generates DNS records required when hosting email for a domain on WPCloud's Stalwart Mail Server.
+ * Generates the 6 mandatory DNS records required for WPCloud mail hosting & domain-locked HTTPS webmail.
  */
 export function buildMailDomainDnsInstructions(
   mailDomain: MailDomainRecord,
   vpsIpv4: string
 ): DnsRecordInstruction[] {
+  const webmailHostname =
+    mailDomain.webmailHostname || `webmail.${mailDomain.domain}`;
   return [
     {
       type: "A",
       name: "mail",
       value: vpsIpv4,
       ttl: 300,
-      purpose: `Points ${mailDomain.mailHostname} (IMAP/SMTP & Webmail) to your VPS`,
+      purpose: `Points ${mailDomain.mailHostname} (IMAP/SMTP & SSL certificate) to your VPS`,
+    },
+    {
+      type: "A",
+      name: "webmail",
+      value: vpsIpv4,
+      ttl: 300,
+      purpose: `Points ${webmailHostname} (HTTPS webmail & SSL certificate) to your VPS`,
     },
     {
       type: "MX",
       name: "@",
       value: `10 ${mailDomain.mailHostname}`,
       ttl: 3600,
-      purpose: `Routes incoming emails for @${mailDomain.domain} to your WPCloud Mail Server`,
+      purpose: `Routes incoming email for @${mailDomain.domain} to this server`,
     },
     {
       type: "TXT",
       name: "@",
       value: `v=spf1 ip4:${vpsIpv4} mx ~all`,
       ttl: 3600,
-      purpose: "SPF record authorizing your VPS to send email for this domain",
+      purpose: "Authorizes your VPS to send email for this domain (SPF)",
     },
     {
       type: "TXT",
       name: `${mailDomain.dkimSelector}._domainkey`,
       value: `v=DKIM1; k=rsa; p=${mailDomain.dkimPublicKey}`,
       ttl: 3600,
-      purpose: "2048-bit DKIM cryptographic signature so Gmail/Outlook trust your emails",
+      purpose: "Cryptographic email signature (DKIM)",
     },
     {
       type: "TXT",
       name: "_dmarc",
       value: `v=DMARC1; p=quarantine; rua=mailto:postmaster@${mailDomain.domain}`,
       ttl: 3600,
-      purpose: "DMARC policy protecting your domain against spoofing",
-    },
-    {
-      type: "PTR",
-      name: vpsIpv4,
-      value: mailDomain.mailHostname,
-      ttl: 3600,
-      purpose: "Set Reverse DNS (rDNS) in Contabo Customer Control Panel -> IP Management",
+      purpose: "Spoofing protection policy (DMARC)",
     },
   ];
 }
 
 /**
- * Generates a minimal HTTP-01 ACME challenge Nginx vhost for mail.<domain>
- * so Certbot can issue a trusted Let's Encrypt certificate for IMAP/POP3/SMTP.
+ * Generates a minimal HTTP-01 ACME challenge Nginx vhost for mail.<domain> and/or webmail.<domain>
+ * so Certbot can issue a trusted SAN Let's Encrypt certificate.
  */
 export function generateMailAcmeNginxConfig(
-  mailHostname: string,
+  hostnames: string | string[],
   acmeWebroot: string
 ): string {
+  const list = (Array.isArray(hostnames) ? hostnames : [hostnames])
+    .map((h) => h.trim())
+    .filter(Boolean);
+  if (list.length === 0) {
+    throw new Error("At least one hostname is required for ACME Nginx config.");
+  }
+  const serverNames = list.join(" ");
+
   return [
-    `# WPCloud ACME Webroot Helper for ${mailHostname}`,
+    `# WPCloud ACME Webroot Helper for ${serverNames}`,
     `server {`,
     `    listen 80;`,
     `    listen [::]:80;`,
-    `    server_name ${mailHostname};`,
+    `    server_name ${serverNames};`,
     ``,
     `    location ^~ /.well-known/acme-challenge/ {`,
     `        root ${acmeWebroot};`,
@@ -706,6 +907,81 @@ export function generateMailAcmeNginxConfig(
     ``,
     `    location / {`,
     `        return 404;`,
+    `    }`,
+    `}`,
+    ``,
+  ].join("\n");
+}
+
+/**
+ * Generates the HTTPS domain-locked webmail Nginx reverse proxy for webmail.<domain>
+ * using the SAN certificate stored at /etc/letsencrypt/live/mail.<domain>/.
+ */
+export function generateMailWebmailNginxConfig(params: {
+  domain: string;
+  mailHostname: string;
+  webmailHostname: string;
+  panelPort: number;
+  acmeWebroot: string;
+  wpcloudRoot?: string;
+}): string {
+  const {
+    domain,
+    mailHostname,
+    webmailHostname,
+    panelPort,
+    acmeWebroot,
+    wpcloudRoot = "/opt/wpcloud",
+  } = params;
+  const sslCert = `/etc/letsencrypt/live/${mailHostname}/fullchain.pem`;
+  const sslKey = `/etc/letsencrypt/live/${mailHostname}/privkey.pem`;
+
+  return [
+    `# ============================================================================`,
+    `# WPCloud Domain-Locked HTTPS Webmail Proxy for: ${domain}`,
+    `# File: ${wpcloudRoot}/nginx/sites/${mailHostname}.conf`,
+    `# ============================================================================`,
+    `server {`,
+    `    listen 80;`,
+    `    listen [::]:80;`,
+    `    server_name ${mailHostname} ${webmailHostname};`,
+    ``,
+    `    location ^~ /.well-known/acme-challenge/ {`,
+    `        root ${acmeWebroot};`,
+    `        default_type "text/plain";`,
+    `        allow all;`,
+    `    }`,
+    ``,
+    `    location / {`,
+    `        return 301 https://${webmailHostname}$request_uri;`,
+    `    }`,
+    `}`,
+    ``,
+    `server {`,
+    ...buildSslServerLines(sslCert, sslKey),
+    `    server_name ${webmailHostname};`,
+    `    client_max_body_size 32M;`,
+    ``,
+    ...buildSecurityHeaderLines(true, true),
+    ``,
+    `    location ^~ /.well-known/acme-challenge/ {`,
+    `        root ${acmeWebroot};`,
+    `        default_type "text/plain";`,
+    `        allow all;`,
+    `    }`,
+    ``,
+    `    location / {`,
+    `        proxy_pass http://127.0.0.1:${panelPort};`,
+    `        proxy_http_version 1.1;`,
+    `        proxy_set_header Host $host;`,
+    `        proxy_set_header X-Real-IP $remote_addr;`,
+    `        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`,
+    `        proxy_set_header X-Forwarded-Proto https;`,
+    `        proxy_set_header Upgrade $http_upgrade;`,
+    `        proxy_set_header Connection "upgrade";`,
+    `        proxy_set_header X-WPCloud-Surface "webmail";`,
+    `        proxy_set_header X-WPCloud-Webmail-Domain "${domain}";`,
+    `        proxy_read_timeout 300s;`,
     `    }`,
     `}`,
     ``,

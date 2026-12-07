@@ -7,10 +7,14 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { Resolver } from "node:dns/promises";
 import {
+  DomainSchema,
   buildSiteDnsInstructions,
   generateMailAcmeNginxConfig,
+  generateMailWebmailNginxConfig,
+  generateMaintenanceHtml,
   generateNginxMasterInclude,
   generateNginxSiteConfig,
+  generatePanelNginxConfig,
   generatePhpFpmPoolConfig,
   generateWpPreviewMuPlugin,
   generateWpSmtpMuPlugin,
@@ -161,13 +165,30 @@ export class AgentEngine {
     );
   }
 
-  private resolveUploadPath(fileName: string): string {
+  private resolveSafeUploadsDir(uploadsDir?: string): string {
+    const baseUploadsDir = this.resolveSafePathInsideRoot("data", "uploads");
+    if (!uploadsDir || !uploadsDir.trim()) {
+      return baseUploadsDir;
+    }
+    const candidate = path.resolve(baseUploadsDir, uploadsDir);
+    const rel = path.relative(baseUploadsDir, candidate);
+    if (rel.startsWith("..") || path.isAbsolute(rel)) {
+      throw new Error(
+        `SAFETY GUARD: Refusing uploadsDir outside data/uploads (${uploadsDir})`
+      );
+    }
+    return rel === ""
+      ? baseUploadsDir
+      : this.resolveSafePathInsideRoot("data", "uploads", rel);
+  }
+
+  private resolveUploadPath(fileName: string, uploadsDir?: string): string {
     if (!fileName || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(fileName)) {
       throw new Error(`Invalid upload filename: ${fileName}`);
     }
-    const uploadsDir = path.resolve(this.wpcloudRoot, "data", "uploads");
-    const resolved = path.resolve(uploadsDir, fileName);
-    if (!resolved.startsWith(uploadsDir + path.sep)) {
+    const safeUploadsDir = this.resolveSafeUploadsDir(uploadsDir);
+    const resolved = path.resolve(safeUploadsDir, fileName);
+    if (!resolved.startsWith(safeUploadsDir + path.sep)) {
       throw new Error("Path traversal detected in upload filename");
     }
     return resolved;
@@ -175,6 +196,82 @@ export class AgentEngine {
 
   private escapeSqlLiteral(value: string): string {
     return value.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  }
+
+  private resolveSafePathInsideRoot(...segments: string[]): string {
+    const rootResolved = path.resolve(this.wpcloudRoot);
+    const targetResolved = path.resolve(rootResolved, ...segments);
+    if (
+      targetResolved === rootResolved ||
+      !targetResolved.startsWith(rootResolved + path.sep)
+    ) {
+      throw new Error(
+        `SAFETY GUARD: Refusing path outside wpcloudRoot (${targetResolved})`
+      );
+    }
+    return targetResolved;
+  }
+
+  private validateDomainName(domain: string): string {
+    return DomainSchema.parse(domain);
+  }
+
+  private validateLocalPart(localPart: string): string {
+    const clean = localPart.trim().toLowerCase();
+    if (
+      !clean ||
+      clean === "." ||
+      clean === ".." ||
+      clean.includes("..") ||
+      !/^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$/.test(clean)
+    ) {
+      throw new Error(`Invalid mailbox local part: ${localPart}`);
+    }
+    return clean;
+  }
+
+  private async resolveARecords(hostname: string): Promise<string[]> {
+    const resolver = new Resolver();
+    resolver.setServers(["1.1.1.1", "8.8.8.8"]);
+    try {
+      return await resolver.resolve4(hostname);
+    } catch {
+      return [];
+    }
+  }
+
+  private async reloadNginxIfValid(actionPrefix: string): Promise<void> {
+    const testRes = await this.runSafeCommand(`${actionPrefix}_test`, "nginx", ["-t"], {
+      allowFail: true,
+    });
+    if (testRes.exitCode === 0) {
+      await this.runSafeCommand(`${actionPrefix}_reload`, "systemctl", ["reload", "nginx"], {
+        allowFail: true,
+      });
+    }
+  }
+
+  private async ensureCertbotDeployHook(): Promise<void> {
+    if (this.isDryRun || process.platform !== "linux") return;
+    const hookDir = "/etc/letsencrypt/renewal-hooks/deploy";
+    const hookPath = path.join(hookDir, "wpcloud-reload.sh");
+    const hookScript = [
+      "#!/usr/bin/env bash",
+      "set -euo pipefail",
+      "if command -v nginx >/dev/null 2>&1 && nginx -t >/dev/null 2>&1; then",
+      "  systemctl reload nginx || true",
+      "fi",
+      "if systemctl is-active --quiet dovecot 2>/dev/null; then",
+      "  systemctl reload dovecot || true",
+      "fi",
+      "if systemctl is-active --quiet postfix 2>/dev/null; then",
+      "  systemctl reload postfix || true",
+      "fi",
+      "",
+    ].join("\n");
+    await fs.mkdir(hookDir, { recursive: true });
+    await fs.writeFile(hookPath, hookScript, { encoding: "utf8", mode: 0o755 });
+    await fs.chmod(hookPath, 0o755);
   }
 
   /**
@@ -193,6 +290,7 @@ export class AgentEngine {
       path.join(this.wpcloudRoot, "adminer"),
       path.join(this.wpcloudRoot, "logs"),
       path.join(this.wpcloudRoot, "ssl", "panel"),
+      path.join(this.wpcloudRoot, "ssl", "acme-webroot"),
       path.join(this.wpcloudRoot, "data"),
       path.join(this.wpcloudRoot, "data", "uploads"),
       path.join(this.wpcloudRoot, "backups"),
@@ -287,6 +385,23 @@ export class AgentEngine {
   }
 
   /**
+   * Writes the static HTTP 503 maintenance HTML snippet under /opt/wpcloud/nginx/snippets/maintenance.html.
+   */
+  public async ensureMaintenancePage(): Promise<string> {
+    await this.ensureDirectoryLayout();
+    const maintPath = this.resolveSafePathInsideRoot(
+      "nginx",
+      "snippets",
+      "maintenance.html"
+    );
+    await fs.writeFile(maintPath, generateMaintenanceHtml(), {
+      encoding: "utf8",
+      mode: 0o644,
+    });
+    return maintPath;
+  }
+
+  /**
    * Writes /opt/wpcloud/nginx/sites/<domain>.conf, runs `nginx -t`, and reloads nginx.
    * Rolls back automatically if `nginx -t` fails so existing sites never go down.
    */
@@ -295,6 +410,7 @@ export class AgentEngine {
     phpVersion: string;
     sslEnabled: boolean;
     previewPort?: number;
+    maintenanceMode?: boolean;
     options: NginxSiteOptions;
   }): Promise<{ configPath: string; configContent: string }> {
     await this.ensureDirectoryLayout();
@@ -306,13 +422,20 @@ export class AgentEngine {
       );
     }
 
+    let maintenanceHtmlPath: string | undefined;
+    if (params.maintenanceMode) {
+      maintenanceHtmlPath = await this.ensureMaintenancePage();
+    }
+
     const configContent = generateNginxSiteConfig({
       domain: params.domain,
-      wpcloudRoot: "/opt/wpcloud",
+      wpcloudRoot: this.wpcloudRoot,
       phpVersion: params.phpVersion,
       sslEnabled: params.sslEnabled,
       options: params.options,
       previewPort: params.previewPort,
+      maintenanceMode: params.maintenanceMode,
+      maintenanceHtmlPath,
     });
 
     const configPath = path.join(
@@ -352,21 +475,23 @@ export class AgentEngine {
 
     await this.runSafeCommand("nginx.reload", "systemctl", ["reload", "nginx"]);
 
-    // Install or remove preview mu-plugin and UFW preview port depending on whether previewPort is active
-    if (params.previewPort && params.previewPort > 0) {
-      await this.writeWpPreviewMuPlugin(params.domain, params.previewPort);
-      await this.runSafeCommand(
-        "firewall.preview_port",
-        "ufw",
-        ["allow", `${params.previewPort}/tcp`, "comment", `WPCloud Preview ${params.domain}`],
-        { allowFail: true }
-      );
-    } else {
-      await this.removeWpPreviewMuPlugin(params.domain);
-      if (previousContent) {
-        const oldPortMatch = previousContent.match(/listen\s+(38\d{3})\s*;/);
-        if (oldPortMatch) {
-          await this.removePreviewPortFirewall(Number(oldPortMatch[1]));
+    // Install or remove preview mu-plugin and UFW preview port when not in maintenance mode
+    if (!params.maintenanceMode) {
+      if (params.previewPort && params.previewPort > 0) {
+        await this.writeWpPreviewMuPlugin(params.domain, params.previewPort);
+        await this.runSafeCommand(
+          "firewall.preview_port",
+          "ufw",
+          ["allow", `${params.previewPort}/tcp`, "comment", `WPCloud Preview ${params.domain}`],
+          { allowFail: true }
+        );
+      } else {
+        await this.removeWpPreviewMuPlugin(params.domain);
+        if (previousContent) {
+          const oldPortMatch = previousContent.match(/listen\s+(38\d{3})\s*;/);
+          if (oldPortMatch) {
+            await this.removePreviewPortFirewall(Number(oldPortMatch[1]));
+          }
         }
       }
     }
@@ -616,16 +741,18 @@ export class AgentEngine {
     tablePrefix: string;
     filesArchiveName: string;
     sqlDumpName: string;
+    uploadsDir?: string;
     replaceDomain?: boolean;
     oldDomain?: string;
   }): Promise<void> {
     const siteRoot = path.join(this.wpcloudRoot, "sites", params.domain);
     const publicDir = path.join(siteRoot, "public");
+    this.resolveSafeUploadsDir(params.uploadsDir);
     const archivePath = params.filesArchiveName
-      ? this.resolveUploadPath(params.filesArchiveName)
+      ? this.resolveUploadPath(params.filesArchiveName, params.uploadsDir)
       : "";
     const sqlPath = params.sqlDumpName
-      ? this.resolveUploadPath(params.sqlDumpName)
+      ? this.resolveUploadPath(params.sqlDumpName, params.uploadsDir)
       : "";
 
     if (this.isDryRun) {
@@ -1075,8 +1202,9 @@ export class AgentEngine {
         : `If this domain uses Titan Mail or another email provider on Hostinger, keep its MX (mx1.titan.email, mx2.titan.email) and SPF (v=spf1 include:spf.titan.email ~all) records intact when updating your A record. Note: if the Titan mailbox was bundled free with a Hostinger shared hosting plan and you cancel that Hostinger plan, back up or migrate the mailbox first using WPCloud's Mail -> Titan IMAP Sync tool.`,
     };
 
-    const apexMatchesVps = apexIps.includes(params.vpsIpv4);
-    const wwwMatchesVps = !params.includeWww || wwwIps.includes(params.vpsIpv4);
+    const apexMatchesVps = Boolean(params.vpsIpv4) && apexIps.includes(params.vpsIpv4);
+    const wwwMatchesVps =
+      !params.includeWww || (Boolean(params.vpsIpv4) && wwwIps.includes(params.vpsIpv4));
 
     const instructions = buildSiteDnsInstructions({
       domain: params.domain,
@@ -1238,7 +1366,18 @@ export class AgentEngine {
   // ============================================================================
 
   public getMailboxRoot(domain: string, localPart: string): string {
-    return path.join(this.wpcloudRoot, "mail", "mailboxes", domain, localPart);
+    const cleanDomain = this.validateDomainName(domain);
+    const cleanLocal = this.validateLocalPart(localPart);
+    const mailboxesBase = this.resolveSafePathInsideRoot("mail", "mailboxes");
+    const domainRoot = path.resolve(mailboxesBase, cleanDomain);
+    const mailboxRoot = path.resolve(domainRoot, cleanLocal);
+    if (
+      !domainRoot.startsWith(mailboxesBase + path.sep) ||
+      !mailboxRoot.startsWith(domainRoot + path.sep)
+    ) {
+      throw new Error(`SAFETY GUARD: Invalid mailbox path (${mailboxRoot})`);
+    }
+    return mailboxRoot;
   }
 
   public getMaildirRoot(domain: string, localPart: string): string {
@@ -1405,10 +1544,14 @@ export class AgentEngine {
           // ignore
         }
       }
-      await fs.writeFile(path.join(dkimBase, "KeyTable"), keyTableLines.join("\n") + "\n", "utf8");
+      await fs.writeFile(
+        path.join(dkimBase, "KeyTable"),
+        keyTableLines.length > 0 ? keyTableLines.join("\n") + "\n" : "",
+        "utf8"
+      );
       await fs.writeFile(
         path.join(dkimBase, "SigningTable"),
-        signingTableLines.join("\n") + "\n",
+        signingTableLines.length > 0 ? signingTableLines.join("\n") + "\n" : "",
         "utf8"
       );
       await this.runSafeCommand("opendkim.chown", "chown", ["-R", "opendkim:opendkim", dkimBase], {
@@ -1433,10 +1576,32 @@ export class AgentEngine {
     password: string;
     quotaMb: number;
   }): Promise<{ mailboxRoot: string; maildirRoot: string }> {
+    const cleanDomain = this.validateDomainName(params.domain);
+    const cleanLocal = this.validateLocalPart(params.localPart);
+    const cleanEmail = `${cleanLocal}@${cleanDomain}`;
+    if (params.email && params.email.trim().toLowerCase() !== cleanEmail) {
+      throw new Error(`Mailbox email (${params.email}) does not match ${cleanEmail}`);
+    }
+    if (
+      !Number.isFinite(params.quotaMb) ||
+      !Number.isInteger(params.quotaMb) ||
+      params.quotaMb < 1
+    ) {
+      throw new Error(`Invalid mailbox quotaMb: ${params.quotaMb}`);
+    }
+
     await this.ensureDirectoryLayout();
     const mailDir = path.join(this.wpcloudRoot, "mail");
-    const mailboxRoot = this.getMailboxRoot(params.domain, params.localPart);
-    const maildirRoot = this.getMaildirRoot(params.domain, params.localPart);
+    const mailboxesBase = this.resolveSafePathInsideRoot("mail", "mailboxes");
+    const mailboxRoot = this.getMailboxRoot(cleanDomain, cleanLocal);
+    if (
+      !path
+        .resolve(mailboxRoot)
+        .startsWith(path.resolve(mailboxesBase, cleanDomain) + path.sep)
+    ) {
+      throw new Error(`SAFETY GUARD: Invalid mailbox path (${mailboxRoot})`);
+    }
+    const maildirRoot = this.getMaildirRoot(cleanDomain, cleanLocal);
 
     await this.ensureMaildirFoldersExist(maildirRoot);
 
@@ -1447,12 +1612,12 @@ export class AgentEngine {
     try {
       passwdLines = (await fs.readFile(passwdPath, "utf8"))
         .split(/\r?\n/)
-        .filter((l) => l.trim().length > 0 && !l.startsWith(`${params.email}:`));
+        .filter((l) => l.trim().length > 0 && !l.startsWith(`${cleanEmail}:`));
     } catch {
       passwdLines = [];
     }
     passwdLines.push(
-      `${params.email}:${dovecotHash}:::::${mailboxRoot}::userdb_quota_rule=*:storage=${params.quotaMb}M`
+      `${cleanEmail}:${dovecotHash}:::::${mailboxRoot}::userdb_quota_rule=*:storage=${params.quotaMb}M`
     );
     await fs.writeFile(passwdPath, passwdLines.join("\n") + "\n", {
       encoding: "utf8",
@@ -1467,10 +1632,10 @@ export class AgentEngine {
     } catch {
       authMap = {};
     }
-    authMap[params.email.toLowerCase()] = {
+    authMap[cleanEmail] = {
       hash: this.hashWebmailPassword(params.password),
-      domain: params.domain,
-      localPart: params.localPart,
+      domain: cleanDomain,
+      localPart: cleanLocal,
     };
     await fs.writeFile(authPath, JSON.stringify(authMap, null, 2), {
       encoding: "utf8",
@@ -1488,8 +1653,8 @@ export class AgentEngine {
     } catch {
       domLines = [];
     }
-    if (!domLines.includes(params.domain.toLowerCase())) {
-      domLines.push(params.domain.toLowerCase());
+    if (!domLines.includes(cleanDomain)) {
+      domLines.push(cleanDomain);
       await fs.writeFile(domainsPath, domLines.join("\n") + "\n", "utf8");
     }
 
@@ -1498,11 +1663,11 @@ export class AgentEngine {
     try {
       vmapLines = (await fs.readFile(vmailboxPath, "utf8"))
         .split(/\r?\n/)
-        .filter((l) => l.trim().length > 0 && !l.startsWith(`${params.email} `));
+        .filter((l) => l.trim().length > 0 && !l.startsWith(`${cleanEmail} `));
     } catch {
       vmapLines = [];
     }
-    vmapLines.push(`${params.email} ${params.domain}/${params.localPart}/Maildir/`);
+    vmapLines.push(`${cleanEmail} ${cleanDomain}/${cleanLocal}/Maildir/`);
     await fs.writeFile(vmailboxPath, vmapLines.join("\n") + "\n", "utf8");
 
     if (!this.isDryRun) {
@@ -1528,10 +1693,10 @@ export class AgentEngine {
       timestamp: new Date().toISOString(),
       action: "mail.create_account",
       binary: "wpcloud-maildir",
-      args: ["provision", params.email, `quota=${params.quotaMb}M`],
+      args: ["provision", cleanEmail, `quota=${params.quotaMb}M`],
       dryRun: this.isDryRun,
       exitCode: 0,
-      stdout: `Provisioned Maildir & virtual auth for ${params.email}`,
+      stdout: `Provisioned Maildir & virtual auth for ${cleanEmail}`,
       stderr: "",
     };
     this.auditLog.unshift(auditEntry);
@@ -1958,7 +2123,56 @@ InternalHosts file:${trustedHostsPath}
   public async syncMailTlsSni(reloadServices = true): Promise<void> {
     if (this.isDryRun) return;
     const certs = await this.getMailDomainsWithCerts();
-    if (certs.length === 0) return;
+    if (certs.length === 0) {
+      const dovecotFile = "/etc/dovecot/conf.d/99-wpcloud.conf";
+      let updated = false;
+      try {
+        const current = await fs.readFile(dovecotFile, "utf8");
+        if (current.includes("\nlocal_name ")) {
+          const base = current.split("\nlocal_name ")[0].trimEnd();
+          await fs.writeFile(dovecotFile, `${base}\n`, "utf8");
+          updated = true;
+        }
+      } catch {
+        // dovecot config not written yet
+      }
+      const sniMapPath = path.join(this.wpcloudRoot, "mail", "sni_map");
+      try {
+        await fs.access(sniMapPath);
+        await fs.writeFile(sniMapPath, "", { encoding: "utf8", mode: 0o600 });
+        await this.runSafeCommand("mail.postmap_sni", "postmap", ["-F", `hash:${sniMapPath}`], {
+          allowFail: true,
+        });
+      } catch {
+        // sni_map not written yet
+      }
+
+      const fallbackCert = path.join(this.wpcloudRoot, "ssl", "panel", "cert.pem");
+      const fallbackKey = path.join(this.wpcloudRoot, "ssl", "panel", "key.pem");
+      await this.runSafeCommand(
+        "mail.postfix_sni_reset",
+        "postconf",
+        [
+          "-e",
+          `smtpd_tls_cert_file=${fallbackCert}`,
+          `smtpd_tls_key_file=${fallbackKey}`,
+          "tls_server_sni_maps=",
+        ],
+        { allowFail: true }
+      );
+
+      if (reloadServices) {
+        if (updated) {
+          await this.runSafeCommand("mail.reload_dovecot_sni", "systemctl", ["reload", "dovecot"], {
+            allowFail: true,
+          });
+        }
+        await this.runSafeCommand("mail.reload_postfix_sni", "systemctl", ["reload", "postfix"], {
+          allowFail: true,
+        });
+      }
+      return;
+    }
 
     // Update Dovecot 99-wpcloud.conf SNI blocks if installed
     const dovecotFile = "/etc/dovecot/conf.d/99-wpcloud.conf";
@@ -2010,45 +2224,740 @@ InternalHosts file:${trustedHostsPath}
     }
   }
 
-  /**
-   * Issues a trusted Let's Encrypt SSL certificate for mail.<domain> via Nginx HTTP-01 webroot
-   * so Gmail, Apple Mail, Outlook, and mobile clients trust IMAP (993), POP3 (995), and SMTP (465/587).
-   */
-  public async issueMailHostnameSsl(domain: string, vpsIpv4?: string): Promise<void> {
-    await this.ensureDirectoryLayout();
-    const mailHostname = `mail.${domain}`;
-    const acmeWebroot = path.join(this.wpcloudRoot, "mail", "acme-webroot");
-    await fs.mkdir(acmeWebroot, { recursive: true });
+  public async hasPanelDomainCert(domain: string): Promise<boolean> {
+    if (this.isDryRun) return false;
+    const clean = domain.trim().toLowerCase();
+    if (!clean) return false;
+    try {
+      await fs.access(`/etc/letsencrypt/live/${clean}/fullchain.pem`);
+      await fs.access(`/etc/letsencrypt/live/${clean}/privkey.pem`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
-    if (!this.isDryRun && vpsIpv4) {
-      const resolver = new Resolver();
-      resolver.setServers(["1.1.1.1", "8.8.8.8"]);
-      let resolved: string[] = [];
-      try {
-        resolved = await resolver.resolve4(mailHostname);
-      } catch {
-        resolved = [];
+  /**
+   * Measures total disk usage in MB for a directory (`du -sk` on Linux with recursive fs walk fallback).
+   * Returns 0 if the directory does not exist or has no file bytes.
+   */
+  public async getDirectoryDiskUsageMb(dirPath: string): Promise<number> {
+    try {
+      await fs.access(dirPath);
+    } catch {
+      return 0;
+    }
+
+    if (process.platform === "linux" && !this.isDryRun) {
+      const res = await this.runSafeCommand("disk.usage", "du", ["-sk", dirPath], {
+        allowFail: true,
+      });
+      if (res.exitCode === 0 && res.stdout) {
+        const kb = Number.parseInt(res.stdout.trim().split(/\s+/)[0] || "0", 10);
+        if (!Number.isNaN(kb) && kb >= 0) {
+          return Number((kb / 1024).toFixed(2));
+        }
       }
-      if (!resolved.includes(vpsIpv4)) {
+    }
+
+    let totalBytes = 0;
+    const walk = async (dir: string): Promise<void> => {
+      let entries;
+      try {
+        entries = await fs.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          await walk(full);
+        } else if (entry.isFile()) {
+          try {
+            const st = await fs.stat(full);
+            totalBytes += st.size;
+          } catch {
+            // ignore unreadable files
+          }
+        }
+      }
+    };
+
+    await walk(dirPath);
+    if (totalBytes <= 0) return 0;
+    return Math.max(0.01, Number((totalBytes / (1024 * 1024)).toFixed(2)));
+  }
+
+  /**
+   * Queries MariaDB information_schema.TABLES for the total size in MB of the given databases.
+   * Returns 0 in dry-run mode or when no valid databases are supplied.
+   */
+  public async getDatabasesDiskUsageMb(dbNames: string[]): Promise<number> {
+    if (this.isDryRun || process.platform !== "linux" || dbNames.length === 0) {
+      return 0;
+    }
+
+    const sanitized = Array.from(
+      new Set(
+        dbNames
+          .map((d) => d.trim())
+          .filter((d) => /^[a-zA-Z0-9_]{1,64}$/.test(d))
+      )
+    );
+    if (sanitized.length === 0) return 0;
+
+    const inList = sanitized.map((name) => `'${name}'`).join(",");
+    const query = `SELECT COALESCE(SUM(data_length + index_length), 0) FROM information_schema.TABLES WHERE table_schema IN (${inList});`;
+
+    const res = await this.runSafeCommand("db.disk_usage", "mysql", ["-N", "-B", "-e", query], {
+      allowFail: true,
+    });
+    if (res.exitCode !== 0 || !res.stdout) return 0;
+
+    const bytes = Number.parseInt(res.stdout.trim(), 10);
+    if (Number.isNaN(bytes) || bytes <= 0) return 0;
+    return Math.max(0.01, Number((bytes / (1024 * 1024)).toFixed(2)));
+  }
+
+  /**
+   * Saves a pre-delete snapshot JSON under backups/<domain>/ and removes all site resources
+   * (Nginx config, PHP-FPM pool/symlink, site directory, MariaDB DB & user, firewall preview rule).
+   */
+  public async removeSiteResources(site: SiteRecord): Promise<{ backupPath: string }> {
+    await this.ensureDirectoryLayout();
+    const cleanDomain = this.validateDomainName(site.domain);
+
+    const backupDir = this.resolveSafePathInsideRoot("backups", cleanDomain);
+    await fs.mkdir(backupDir, { recursive: true });
+    const snapshotPath = this.resolveSafePathInsideRoot(
+      "backups",
+      cleanDomain,
+      `pre-delete-${Date.now()}.snapshot.json`
+    );
+    await fs.writeFile(
+      snapshotPath,
+      JSON.stringify(
+        {
+          ...site,
+          deletedAt: new Date().toISOString(),
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    // 1. Remove Nginx vhost and reload Nginx
+    const nginxConf = this.resolveSafePathInsideRoot("nginx", "sites", `${cleanDomain}.conf`);
+    await fs.rm(nginxConf, { force: true });
+    const nginxTest = await this.runSafeCommand("nginx.test", "nginx", ["-t"], {
+      allowFail: true,
+    });
+    if (nginxTest.exitCode === 0) {
+      await this.runSafeCommand("nginx.reload", "systemctl", ["reload", "nginx"], {
+        allowFail: true,
+      });
+    }
+
+    // 2. Remove preview port firewall rule if present
+    await this.removePreviewPortFirewall(site.previewPort);
+
+    // 3. Remove PHP-FPM pool configs & symlinks across versions and reload affected pools
+    const versions = Array.from(new Set([site.phpVersion, "8.1", "8.2", "8.3"])).filter((v) =>
+      /^\d+\.\d+$/.test(v)
+    );
+    for (const ver of versions) {
+      const poolPath = this.resolveSafePathInsideRoot("php", ver, `${cleanDomain}.conf`);
+      let existed = false;
+      try {
+        await fs.access(poolPath);
+        existed = true;
+      } catch {
+        existed = false;
+      }
+      await fs.rm(poolPath, { force: true });
+
+      if (!this.isDryRun) {
+        const symlinkPath = `/etc/php/${ver}/fpm/pool.d/wpcloud-${cleanDomain}.conf`;
+        try {
+          await fs.lstat(symlinkPath);
+          existed = true;
+        } catch {
+          // ignore
+        }
+        await fs.rm(symlinkPath, { force: true });
+      }
+
+      if (existed || ver === site.phpVersion) {
+        await this.runSafeCommand("php.reload", "systemctl", ["reload", `php${ver}-fpm`], {
+          allowFail: true,
+        });
+      }
+    }
+
+    // 4. Remove site directory (strictly guarded inside <wpcloudRoot>/sites/)
+    const sitesBase = this.resolveSafePathInsideRoot("sites");
+    const siteRoot = this.resolveSafePathInsideRoot("sites", cleanDomain);
+    if (!siteRoot.startsWith(sitesBase + path.sep)) {
+      throw new Error(`SAFETY GUARD: Invalid site root path (${siteRoot})`);
+    }
+    await fs.rm(siteRoot, { recursive: true, force: true });
+
+    // 5. Drop MariaDB database & user if identifiers are valid
+    const statements: string[] = [];
+    if (/^[a-zA-Z0-9_]{1,64}$/.test(site.dbName)) {
+      statements.push(`DROP DATABASE IF EXISTS \`${site.dbName}\`;`);
+    }
+    if (/^[a-zA-Z0-9_]{1,32}$/.test(site.dbUser)) {
+      statements.push(`DROP USER IF EXISTS '${site.dbUser}'@'localhost';`);
+    }
+    if (statements.length > 0) {
+      statements.push("FLUSH PRIVILEGES;");
+      await this.runSafeCommand("db.drop", "mysql", ["-e", statements.join(" ")], {
+        allowFail: true,
+      });
+    }
+
+    // 6. Remove isolated site Linux user if prefixed with wp_
+    if (/^wp_[a-z0-9_-]{1,28}$/.test(site.linuxUser)) {
+      await this.runSafeCommand("user.delete", "userdel", [site.linuxUser], {
+        allowFail: true,
+      });
+    }
+
+    return { backupPath: backupDir };
+  }
+
+  private async removeMailAuthEntries(predicate: (email: string) => boolean): Promise<boolean> {
+    const passwdPath = this.resolveSafePathInsideRoot("mail", "users.passwd");
+    try {
+      const raw = await fs.readFile(passwdPath, "utf8");
+      const kept = raw
+        .split(/\r?\n/)
+        .filter((line) => {
+          const trimmed = line.trim();
+          if (!trimmed) return false;
+          const email = trimmed.split(":")[0]?.trim().toLowerCase() || "";
+          return !predicate(email);
+        });
+      await fs.writeFile(passwdPath, kept.length > 0 ? kept.join("\n") + "\n" : "", {
+        encoding: "utf8",
+        mode: 0o640,
+      });
+    } catch {
+      // users.passwd not present yet
+    }
+
+    const authPath = this.resolveSafePathInsideRoot("mail", "webmail-users.json");
+    try {
+      const authMap = JSON.parse(await fs.readFile(authPath, "utf8")) as Record<
+        string,
+        { hash: string; domain: string; localPart: string }
+      >;
+      let changed = false;
+      for (const key of Object.keys(authMap)) {
+        if (predicate(key.trim().toLowerCase())) {
+          delete authMap[key];
+          changed = true;
+        }
+      }
+      if (changed) {
+        await fs.writeFile(authPath, JSON.stringify(authMap, null, 2), {
+          encoding: "utf8",
+          mode: 0o600,
+        });
+      }
+    } catch {
+      // webmail-users.json not present yet
+    }
+
+    let vmailboxUpdated = false;
+    const vmailboxPath = this.resolveSafePathInsideRoot("mail", "vmailbox");
+    try {
+      const raw = await fs.readFile(vmailboxPath, "utf8");
+      const lines = raw.split(/\r?\n/);
+      const kept = lines.filter((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return false;
+        const email = trimmed.split(/\s+/)[0]?.trim().toLowerCase() || "";
+        return !predicate(email);
+      });
+      await fs.writeFile(vmailboxPath, kept.length > 0 ? kept.join("\n") + "\n" : "", "utf8");
+      vmailboxUpdated = true;
+    } catch {
+      // vmailbox not present yet
+    }
+
+    if (vmailboxUpdated && !this.isDryRun) {
+      await this.runSafeCommand("mail.postmap", "postmap", [vmailboxPath], {
+        allowFail: true,
+      });
+    }
+
+    return vmailboxUpdated;
+  }
+
+  /**
+   * Deletes a single mailbox account's Dovecot/Postfix/Webmail auth entries and Maildir files.
+   */
+  public async deleteMailboxAccount(domain: string, localPart: string): Promise<void> {
+    const cleanDomain = this.validateDomainName(domain);
+    const cleanLocal = this.validateLocalPart(localPart);
+    const targetEmail = `${cleanLocal}@${cleanDomain}`;
+
+    await this.removeMailAuthEntries((email) => email === targetEmail);
+
+    const mailboxesBase = this.resolveSafePathInsideRoot("mail", "mailboxes");
+    const mailboxRoot = this.resolveSafePathInsideRoot(
+      "mail",
+      "mailboxes",
+      cleanDomain,
+      cleanLocal
+    );
+    if (!mailboxRoot.startsWith(mailboxesBase + path.sep)) {
+      throw new Error(`SAFETY GUARD: Invalid mailbox path (${mailboxRoot})`);
+    }
+    await fs.rm(mailboxRoot, { recursive: true, force: true });
+
+    this.auditLog.unshift({
+      id: `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+      action: "mail.delete_account",
+      binary: "wpcloud-maildir",
+      args: ["delete", targetEmail],
+      dryRun: this.isDryRun,
+      exitCode: 0,
+      stdout: `Deleted Maildir & virtual auth for ${targetEmail}`,
+      stderr: "",
+    });
+  }
+
+  /**
+   * Deletes all resources associated with a mail domain (mailboxes, auth entries, DKIM keys,
+   * Postfix domains list, Nginx mail/webmail vhost, and TLS SNI mappings).
+   */
+  public async deleteMailDomainResources(domain: string): Promise<void> {
+    const cleanDomain = this.validateDomainName(domain);
+    const suffix = `@${cleanDomain}`;
+
+    await this.removeMailAuthEntries((email) => email.endsWith(suffix));
+
+    const domainsPath = this.resolveSafePathInsideRoot("mail", "domains");
+    try {
+      const raw = await fs.readFile(domainsPath, "utf8");
+      const kept = raw
+        .split(/\r?\n/)
+        .map((l) => l.trim().toLowerCase())
+        .filter((l) => Boolean(l) && l !== cleanDomain);
+      await fs.writeFile(domainsPath, kept.length > 0 ? kept.join("\n") + "\n" : "", "utf8");
+    } catch {
+      // domains file not present yet
+    }
+
+    const dkimBase = this.resolveSafePathInsideRoot("mail", "dkim");
+    const dkimDir = this.resolveSafePathInsideRoot("mail", "dkim", cleanDomain);
+    if (!dkimDir.startsWith(dkimBase + path.sep)) {
+      throw new Error(`SAFETY GUARD: Invalid DKIM path (${dkimDir})`);
+    }
+    await fs.rm(dkimDir, { recursive: true, force: true });
+    await this.syncOpenDkimTables();
+
+    const mailboxesBase = this.resolveSafePathInsideRoot("mail", "mailboxes");
+    const domainMailboxesDir = this.resolveSafePathInsideRoot("mail", "mailboxes", cleanDomain);
+    if (!domainMailboxesDir.startsWith(mailboxesBase + path.sep)) {
+      throw new Error(`SAFETY GUARD: Invalid domain mailboxes path (${domainMailboxesDir})`);
+    }
+    await fs.rm(domainMailboxesDir, { recursive: true, force: true });
+
+    const mailNginxConf = this.resolveSafePathInsideRoot(
+      "nginx",
+      "sites",
+      `mail.${cleanDomain}.conf`
+    );
+    await fs.rm(mailNginxConf, { force: true });
+
+    const nginxTest = await this.runSafeCommand("nginx.test_mail_delete", "nginx", ["-t"], {
+      allowFail: true,
+    });
+    if (nginxTest.exitCode === 0) {
+      await this.runSafeCommand("nginx.reload_mail_delete", "systemctl", ["reload", "nginx"], {
+        allowFail: true,
+      });
+    }
+
+    await this.syncMailTlsSni(true);
+
+    this.auditLog.unshift({
+      id: `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      timestamp: new Date().toISOString(),
+      action: "mail.delete_domain",
+      binary: "wpcloud-maildir",
+      args: ["delete-domain", cleanDomain],
+      dryRun: this.isDryRun,
+      exitCode: 0,
+      stdout: `Deleted mail domain resources for ${cleanDomain}`,
+      stderr: "",
+    });
+  }
+
+  private async listManagedWpAndMailDomains(): Promise<Set<string>> {
+    const reserved = new Set<string>();
+    const nginxSitesDir = path.join(this.wpcloudRoot, "nginx", "sites");
+    const ignoredConfs = new Set([
+      "00-adminer.conf",
+      "01-wpcloud-admin.conf",
+      "02-wpcloud-portal.conf",
+      "wpcloud-conf.d.conf",
+    ]);
+
+    try {
+      const files = await fs.readdir(nginxSitesDir);
+      for (const file of files) {
+        if (!file.endsWith(".conf") || ignoredConfs.has(file)) continue;
+        const baseDomain = file.slice(0, -".conf".length).toLowerCase();
+        reserved.add(baseDomain);
+        try {
+          const content = await fs.readFile(path.join(nginxSitesDir, file), "utf8");
+          for (const match of content.matchAll(/^\s*server_name\s+([^;]+);/gm)) {
+            for (const token of match[1].trim().split(/\s+/)) {
+              if (token && token !== "_" && !token.startsWith("$")) {
+                reserved.add(token.toLowerCase());
+              }
+            }
+          }
+        } catch {
+          // ignore unreadable conf
+        }
+      }
+    } catch {
+      // nginx/sites may not exist yet
+    }
+
+    try {
+      const siteDirs = await fs.readdir(path.join(this.wpcloudRoot, "sites"), {
+        withFileTypes: true,
+      });
+      for (const entry of siteDirs) {
+        if (entry.isDirectory()) {
+          const dom = entry.name.toLowerCase();
+          reserved.add(dom);
+          reserved.add(`www.${dom}`);
+        }
+      }
+    } catch {
+      // sites dir may not exist yet
+    }
+
+    try {
+      const mailDoms = (await fs.readFile(path.join(this.wpcloudRoot, "mail", "domains"), "utf8"))
+        .split(/\r?\n/)
+        .map((l) => l.trim().toLowerCase())
+        .filter(Boolean);
+      for (const dom of mailDoms) {
+        reserved.add(`mail.${dom}`);
+        reserved.add(`webmail.${dom}`);
+      }
+    } catch {
+      // mail/domains may not exist yet
+    }
+
+    return reserved;
+  }
+
+  /**
+   * Configures Nginx reverse proxy vhosts and Let's Encrypt HTTPS for the separate
+   * Admin Panel and Customer Portal subdomains without ever touching external or WordPress site vhosts.
+   */
+  public async configurePanelDomainsNginxAndSsl(params: {
+    adminDomain: string;
+    portalDomain: string;
+    letsencryptEmail: string;
+    panelPort: number;
+    vpsIpv4?: string;
+    attemptSsl?: boolean;
+  }): Promise<{ adminSslReady: boolean; portalSslReady: boolean; warnings: string[] }> {
+    const adminDomain = this.validateDomainName(params.adminDomain);
+    const portalDomain = this.validateDomainName(params.portalDomain);
+    if (adminDomain === portalDomain) {
+      throw new Error(
+        "Admin panel domain and customer portal domain must be distinct hostnames."
+      );
+    }
+
+    const panelPort = Number(params.panelPort);
+    if (!Number.isInteger(panelPort) || panelPort < 1 || panelPort > 65535) {
+      throw new Error(`Invalid panel port: ${params.panelPort}`);
+    }
+
+    const attemptSsl = params.attemptSsl ?? true;
+    const email = params.letsencryptEmail.trim();
+    if (attemptSsl && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      throw new Error("A valid Let's Encrypt email address is required for SSL issuance.");
+    }
+
+    // Non-interference & collision checks against external Nginx vhosts and existing WP sites
+    const external = await this.inspectExternalNginxDomains();
+    for (const candidate of [adminDomain, portalDomain]) {
+      if (external.externalDomains.includes(candidate)) {
         throw new Error(
-          `DNS A record for ${mailHostname} does not point to ${vpsIpv4} yet (found: ${
-            resolved.join(", ") || "none"
-          }). Add the 'mail' A record in DNS first.`
+          `Non-Interference Guard: ${candidate} is already served by an existing external Nginx vhost.`
         );
       }
     }
 
-    const nginxPath = path.join(this.wpcloudRoot, "nginx", "sites", `${mailHostname}.conf`);
+    const managedReserved = await this.listManagedWpAndMailDomains();
+    for (const candidate of [adminDomain, portalDomain]) {
+      if (managedReserved.has(candidate)) {
+        throw new Error(
+          `Collision Guard: ${candidate} conflicts with an existing WPCloud site or mail hostname.`
+        );
+      }
+    }
+
+    await this.ensureDirectoryLayout();
+    const acmeWebroot = this.resolveSafePathInsideRoot("ssl", "acme-webroot");
+    await fs.mkdir(acmeWebroot, { recursive: true });
+
+    const adminConfPath = this.resolveSafePathInsideRoot(
+      "nginx",
+      "sites",
+      "01-wpcloud-admin.conf"
+    );
+    const portalConfPath = this.resolveSafePathInsideRoot(
+      "nginx",
+      "sites",
+      "02-wpcloud-portal.conf"
+    );
+
+    const readOptional = async (filePath: string): Promise<string | null> => {
+      try {
+        return await fs.readFile(filePath, "utf8");
+      } catch {
+        return null;
+      }
+    };
+
+    const prevAdminConf = await readOptional(adminConfPath);
+    const prevPortalConf = await readOptional(portalConfPath);
+
+    const rollbackPanelConfigs = async (reloadAfterRestore: boolean) => {
+      if (prevAdminConf !== null) {
+        await fs.writeFile(adminConfPath, prevAdminConf, "utf8");
+      } else {
+        await fs.rm(adminConfPath, { force: true });
+      }
+      if (prevPortalConf !== null) {
+        await fs.writeFile(portalConfPath, prevPortalConf, "utf8");
+      } else {
+        await fs.rm(portalConfPath, { force: true });
+      }
+      if (reloadAfterRestore) {
+        await this.reloadNginxIfValid("nginx.rollback_panel");
+      }
+    };
+
+    let adminSslReady = await this.hasPanelDomainCert(adminDomain);
+    let portalSslReady = await this.hasPanelDomainCert(portalDomain);
+
+    await fs.writeFile(
+      adminConfPath,
+      generatePanelNginxConfig({
+        domain: adminDomain,
+        surface: "admin",
+        panelPort,
+        wpcloudRoot: this.wpcloudRoot,
+        sslEnabled: adminSslReady,
+      }),
+      "utf8"
+    );
+    await fs.writeFile(
+      portalConfPath,
+      generatePanelNginxConfig({
+        domain: portalDomain,
+        surface: "portal",
+        panelPort,
+        wpcloudRoot: this.wpcloudRoot,
+        sslEnabled: portalSslReady,
+      }),
+      "utf8"
+    );
+
+    const initialTest = await this.runSafeCommand("nginx.test_panel", "nginx", ["-t"], {
+      allowFail: true,
+    });
+    if (initialTest.exitCode !== 0) {
+      await rollbackPanelConfigs(false);
+      throw new Error(
+        `nginx -t failed for panel domains (rolled back automatically): ${initialTest.stderr}`
+      );
+    }
+    await this.runSafeCommand("nginx.reload_panel", "systemctl", ["reload", "nginx"]);
+
+    const warnings: string[] = [];
+
+    if (attemptSsl) {
+      await this.ensureCertbotDeployHook();
+
+      const issueDomainCert = async (
+        targetDomain: string,
+        surface: "admin" | "portal",
+        existingCert: boolean
+      ): Promise<boolean> => {
+        if (!this.isDryRun && params.vpsIpv4) {
+          const resolved = await this.resolveARecords(targetDomain);
+          if (!resolved.includes(params.vpsIpv4)) {
+            warnings.push(
+              `DNS A record for ${targetDomain} (${surface}) does not point to ${params.vpsIpv4} yet (found: ${
+                resolved.join(", ") || "none"
+              }). Keeping HTTP ACME challenge active until DNS propagates.`
+            );
+            return existingCert;
+          }
+        }
+
+        const certRes = await this.runSafeCommand(
+          `ssl.certbot_panel_${surface}`,
+          "certbot",
+          [
+            "certonly",
+            "--webroot",
+            "-w",
+            acmeWebroot,
+            "-d",
+            targetDomain,
+            "--non-interactive",
+            "--agree-tos",
+            "--keep-until-expiring",
+            "-m",
+            email,
+          ],
+          { allowFail: true }
+        );
+
+        if (certRes.exitCode !== 0) {
+          warnings.push(
+            `Certbot failed for ${targetDomain}: ${
+              certRes.stderr || certRes.stdout || "unknown error"
+            }. Keeping HTTP ACME challenge active.`
+          );
+          return existingCert;
+        }
+
+        if (this.isDryRun) {
+          return true;
+        }
+        return await this.hasPanelDomainCert(targetDomain);
+      };
+
+      adminSslReady = await issueDomainCert(adminDomain, "admin", adminSslReady);
+      portalSslReady = await issueDomainCert(portalDomain, "portal", portalSslReady);
+
+      await fs.writeFile(
+        adminConfPath,
+        generatePanelNginxConfig({
+          domain: adminDomain,
+          surface: "admin",
+          panelPort,
+          wpcloudRoot: this.wpcloudRoot,
+          sslEnabled: adminSslReady,
+        }),
+        "utf8"
+      );
+      await fs.writeFile(
+        portalConfPath,
+        generatePanelNginxConfig({
+          domain: portalDomain,
+          surface: "portal",
+          panelPort,
+          wpcloudRoot: this.wpcloudRoot,
+          sslEnabled: portalSslReady,
+        }),
+        "utf8"
+      );
+
+      const finalTest = await this.runSafeCommand("nginx.test_panel_ssl", "nginx", ["-t"], {
+        allowFail: true,
+      });
+      if (finalTest.exitCode !== 0) {
+        await rollbackPanelConfigs(true);
+        throw new Error(
+          `nginx -t failed after updating panel SSL configs (rolled back automatically): ${finalTest.stderr}`
+        );
+      }
+      await this.runSafeCommand("nginx.reload_panel_ssl", "systemctl", ["reload", "nginx"]);
+    }
+
+    return { adminSslReady, portalSslReady, warnings };
+  }
+
+  /**
+   * Issues a trusted SAN Let's Encrypt certificate for mail.<domain> and webmail.<domain>
+   * via Nginx HTTP-01 webroot, writes the domain-locked HTTPS webmail reverse proxy vhost,
+   * reloads Nginx, and syncs Dovecot/Postfix TLS SNI.
+   */
+  public async issueMailHostnameSsl(
+    domain: string,
+    vpsIpv4?: string,
+    panelPort?: number
+  ): Promise<void> {
+    await this.ensureDirectoryLayout();
+    const cleanDomain = this.validateDomainName(domain);
+    const mailHostname = `mail.${cleanDomain}`;
+    const webmailHostname = `webmail.${cleanDomain}`;
+    const acmeWebroot = this.resolveSafePathInsideRoot("mail", "acme-webroot");
+    await fs.mkdir(acmeWebroot, { recursive: true });
+
+    const resolvedPanelPort =
+      panelPort && panelPort > 0
+        ? panelPort
+        : Number(process.env.WPCLOUD_PANEL_PORT || 7070);
+
+    if (!this.isDryRun && vpsIpv4) {
+      const [mailIps, webmailIps] = await Promise.all([
+        this.resolveARecords(mailHostname),
+        this.resolveARecords(webmailHostname),
+      ]);
+      const missing: string[] = [];
+      if (!mailIps.includes(vpsIpv4)) {
+        missing.push(`${mailHostname} (found: ${mailIps.join(", ") || "none"})`);
+      }
+      if (!webmailIps.includes(vpsIpv4)) {
+        missing.push(`${webmailHostname} (found: ${webmailIps.join(", ") || "none"})`);
+      }
+      if (missing.length > 0) {
+        throw new Error(
+          `DNS A record(s) for ${missing.join(
+            " and "
+          )} do not point to ${vpsIpv4} yet. Add both 'mail' and 'webmail' A records in DNS first.`
+        );
+      }
+    }
+
+    const nginxPath = this.resolveSafePathInsideRoot(
+      "nginx",
+      "sites",
+      `${mailHostname}.conf`
+    );
     let prevConf: string | null = null;
     try {
       prevConf = await fs.readFile(nginxPath, "utf8");
     } catch {
       prevConf = null;
     }
+    const rollbackMailNginx = async (reloadAfterRestore: boolean) => {
+      if (prevConf !== null) {
+        await fs.writeFile(nginxPath, prevConf, "utf8");
+      } else {
+        await fs.rm(nginxPath, { force: true });
+      }
+      if (reloadAfterRestore) {
+        await this.reloadNginxIfValid("nginx.rollback_mail");
+      }
+    };
 
     await fs.writeFile(
       nginxPath,
-      generateMailAcmeNginxConfig(mailHostname, "/opt/wpcloud/mail/acme-webroot"),
+      generateMailAcmeNginxConfig([mailHostname, webmailHostname], acmeWebroot),
       "utf8"
     );
 
@@ -2056,29 +2965,64 @@ InternalHosts file:${trustedHostsPath}
       allowFail: true,
     });
     if (testRes.exitCode !== 0) {
-      if (prevConf !== null) {
-        await fs.writeFile(nginxPath, prevConf, "utf8");
-      } else {
-        await fs.rm(nginxPath, { force: true });
-      }
+      await rollbackMailNginx(false);
       throw new Error(`nginx -t failed for ${mailHostname}: ${testRes.stderr}`);
     }
 
     await this.runSafeCommand("nginx.reload_mail_acme", "systemctl", ["reload", "nginx"]);
-    await this.runSafeCommand("mail.certbot", "certbot", [
-      "certonly",
-      "--webroot",
-      "-w",
-      acmeWebroot,
-      "-d",
-      mailHostname,
-      "--non-interactive",
-      "--agree-tos",
-      "--keep-until-expiring",
-      "-m",
-      `postmaster@${domain}`,
-    ]);
+    await this.ensureCertbotDeployHook();
 
+    try {
+      await this.runSafeCommand("mail.certbot", "certbot", [
+        "certonly",
+        "--webroot",
+        "--expand",
+        "--cert-name",
+        mailHostname,
+        "-w",
+        acmeWebroot,
+        "-d",
+        mailHostname,
+        "-d",
+        webmailHostname,
+        "--non-interactive",
+        "--agree-tos",
+        "--keep-until-expiring",
+        "-m",
+        `postmaster@${cleanDomain}`,
+      ]);
+    } catch (err) {
+      await rollbackMailNginx(true);
+      throw err;
+    }
+
+    await fs.writeFile(
+      nginxPath,
+      generateMailWebmailNginxConfig({
+        domain: cleanDomain,
+        mailHostname,
+        webmailHostname,
+        panelPort: resolvedPanelPort,
+        acmeWebroot,
+        wpcloudRoot: this.wpcloudRoot,
+      }),
+      "utf8"
+    );
+
+    const webmailTestRes = await this.runSafeCommand(
+      "nginx.test_mail_webmail",
+      "nginx",
+      ["-t"],
+      { allowFail: true }
+    );
+    if (webmailTestRes.exitCode !== 0) {
+      await rollbackMailNginx(true);
+      throw new Error(
+        `nginx -t failed for HTTPS webmail proxy ${webmailHostname} (rolled back): ${webmailTestRes.stderr}`
+      );
+    }
+
+    await this.runSafeCommand("nginx.reload_mail_webmail", "systemctl", ["reload", "nginx"]);
     await this.syncMailTlsSni(true);
   }
 }

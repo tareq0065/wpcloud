@@ -22,6 +22,25 @@ body {
   -webkit-font-smoothing: antialiased;
 }
 
+/* Accessible visually hidden utility that remains visible when focused (e.g., skip links) */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+/* High-contrast keyboard focus ring */
+:where(a:any-link, button, input, select, textarea, summary, [tabindex="0"]):focus-visible {
+  outline: 2px solid #4f46e5;
+  outline-offset: 2px;
+}
+
 /* MANDATORY (dialog guide): prevent scroll gestures inside or over the backdrop from scrolling the page behind it */
 dialog:modal {
   overscroll-behavior: contain;
@@ -38,7 +57,7 @@ dialog::backdrop {
 .table-wrapper {
   overflow: auto;
   max-inline-size: 100%;
-  max-block-size: min(560px, 80vh);
+  max-block-size: min(640px, 80vh);
   container-type: inline-size;
 }
 
@@ -60,7 +79,7 @@ dialog::backdrop {
   background: white;
 }
 
-@container (width < 600px) {
+@container (width < 640px) {
   .table-wrapper table,
   .table-wrapper thead,
   .table-wrapper tbody,
@@ -75,10 +94,11 @@ dialog::backdrop {
   }
 
   .table-wrapper tr {
-    margin-block-end: 1rem;
+    margin-block-end: 0.875rem;
     border: 1px solid #e2e8f0;
     border-radius: 0.75rem;
     overflow: hidden;
+    background: #ffffff;
   }
 
   .table-wrapper tbody th {
@@ -110,6 +130,11 @@ dialog::backdrop {
   }
   .table-wrapper td:nth-child(6)::before {
     content: var(--label-6) ": ";
+    font-weight: 600;
+    color: #475569;
+  }
+  .table-wrapper td:nth-child(7)::before {
+    content: var(--label-7) ": ";
     font-weight: 600;
     color: #475569;
   }
