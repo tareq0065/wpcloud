@@ -12,6 +12,7 @@ import { verifyPassword } from "../src/lib/auth-core.ts";
 import { withDbLock, writeFileAtomic } from "../src/lib/db-mutex.ts";
 import {
   addMailDomain,
+  assignSiteOwner,
   canAccessOwner,
   clearCustomerPendingUploads,
   confirmCustomerPasswordReset,
@@ -1380,5 +1381,134 @@ test("final-fix-wave guards: mailbox localPart traversal, quotaMb validation, wp
       ADMIN_ACTOR
     );
     assert.match(okReplace.output, /Replaced/);
+  });
+});
+
+test("assignSiteOwner transfers site & mail domain, updates customer quotas, enforces domain limit, and manages 503 maintenance", async () => {
+  await withTempWpcloudRoot(async (tmpRoot) => {
+    const makeSiteInput = (domain) => ({
+      domain,
+      siteTitle: domain,
+      wpAdminUser: "wpadmin",
+      wpAdminEmail: `admin@${domain}`,
+      nginxOptions: NginxSiteOptionsSchema.parse({}),
+      phpOptions: PhpPoolOptionsSchema.parse({}),
+    });
+
+    // 1. Existing admin-owned site + matching mail domain + mailbox + real files on disk (~2 MB)
+    const { site: adminSite } = await createNewWordPressSite(
+      makeSiteInput("existing-client.example"),
+      ADMIN_ACTOR
+    );
+    const mailDom = await addMailDomain("existing-client.example", ADMIN_ACTOR);
+    const mb = await createMailbox(
+      {
+        domainId: mailDom.id,
+        localPart: "info",
+        displayName: "Info",
+        password: "MailPassword123!",
+        quotaMb: 2048,
+      },
+      ADMIN_ACTOR
+    );
+
+    const payloadPath = path.join(
+      tmpRoot,
+      "sites",
+      "existing-client.example",
+      "public",
+      "big.bin"
+    );
+    await fs.mkdir(path.dirname(payloadPath), { recursive: true });
+    await fs.writeFile(payloadPath, Buffer.alloc(2 * 1024 * 1024, 0x61));
+
+    // Customer with 1-site limit and 1 MB storage limit (so assigning ~2 MB site triggers 503 maintenance)
+    const custSmall = await createUser({
+      email: "small-quota@example.com",
+      name: "Small Quota",
+      password: "Password123!",
+      maxSites: 1,
+      storageLimitGb: 1,
+      billingCycleYears: 1,
+      autoRenew: false,
+    });
+    const dbForLimit = await getDb();
+    const custRecord = dbForLimit.users.find((u) => u.id === custSmall.id);
+    assert.ok(custRecord);
+    custRecord.storageLimitMb = 1;
+
+    // Customer cannot call assignSiteOwner
+    const custActor = {
+      role: "customer",
+      id: custSmall.id,
+      email: custSmall.email,
+    };
+    await assert.rejects(
+      () => assignSiteOwner(adminSite.id, custSmall.id, custActor),
+      (err) => err.statusCode === 403
+    );
+
+    // Admin assigns existing site + mail domain to custSmall
+    const assignRes = await assignSiteOwner(
+      adminSite.id,
+      custSmall.id,
+      ADMIN_ACTOR,
+      { includeMailDomain: true }
+    );
+    assert.equal(assignRes.site.ownerId, custSmall.id);
+    assert.equal(assignRes.previousOwnerId, "admin");
+    assert.equal(assignRes.mailDomainTransferred, true);
+    assert.equal(assignRes.mailboxesTransferred, 1);
+    assert.ok(assignRes.targetUser);
+    assert.ok(assignRes.targetUser.storageUsedMb >= 2);
+    assert.ok(assignRes.targetUser.storageBreakdown.sitesMb >= 2);
+    assert.equal(assignRes.targetUser.storageExceeded, true);
+    assert.equal(assignRes.site.maintenanceReason, "storage_exceeded");
+
+    const dbAfterAssign = await getDb();
+    assert.equal(
+      dbAfterAssign.mailServer.domains.find((d) => d.id === mailDom.id)?.ownerId,
+      custSmall.id
+    );
+    assert.equal(
+      dbAfterAssign.mailServer.mailboxes.find((m) => m.id === mb.id)?.ownerId,
+      custSmall.id
+    );
+
+    const maintConf = await fs.readFile(
+      path.join(tmpRoot, "nginx", "sites", "existing-client.example.conf"),
+      "utf8"
+    );
+    assert.match(maintConf, /return 503;/);
+
+    // Assigning a second admin site to custSmall is rejected (maxSites = 1)
+    const { site: secondAdminSite } = await createNewWordPressSite(
+      makeSiteInput("second-site.example"),
+      ADMIN_ACTOR
+    );
+    await assert.rejects(
+      () => assignSiteOwner(secondAdminSite.id, custSmall.id, ADMIN_ACTOR),
+      (err) => err.statusCode === 403 && /domain limit/i.test(err.message)
+    );
+
+    // Reassigning back to Admin immediately clears 503 maintenance and zeros custSmall storage
+    const backToAdmin = await assignSiteOwner(
+      adminSite.id,
+      "admin",
+      ADMIN_ACTOR,
+      { includeMailDomain: true }
+    );
+    assert.equal(backToAdmin.site.ownerId, "admin");
+    assert.equal(backToAdmin.site.maintenanceReason, null);
+    assert.equal(backToAdmin.mailDomainTransferred, true);
+    assert.ok(backToAdmin.previousUser);
+    assert.equal(backToAdmin.previousUser.storageUsedMb, 0);
+    assert.equal(backToAdmin.previousUser.storageExceeded, false);
+
+    const restoredConf = await fs.readFile(
+      path.join(tmpRoot, "nginx", "sites", "existing-client.example.conf"),
+      "utf8"
+    );
+    assert.doesNotMatch(restoredConf, /return 503;/);
   });
 });

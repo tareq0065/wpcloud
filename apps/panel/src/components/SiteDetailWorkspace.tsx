@@ -24,6 +24,7 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  UserCheck,
   Wrench,
 } from "lucide-react";
 import type {
@@ -35,6 +36,10 @@ import type {
   WpSmtpConfig,
 } from "@wpcloud/shared";
 import { NativeModalDialog } from "./NativeModalDialog";
+import {
+  AssignSiteOwnerModal,
+  type AssignableCustomerOption,
+} from "./AssignSiteOwnerModal";
 import { useToast } from "./ToastProvider";
 
 interface SiteDetailWorkspaceProps {
@@ -127,6 +132,11 @@ export function SiteDetailWorkspace({
   const [dnsReport, setDnsReport] = useState<DnsCheckReport | null>(null);
   const [vpsIpv4, setVpsIpv4] = useState("");
   const [adminerPort, setAdminerPort] = useState(7071);
+  const [assignableUsers, setAssignableUsers] = useState<
+    AssignableCustomerOption[]
+  >([]);
+  const [hasMatchingMailDomain, setHasMatchingMailDomain] = useState(false);
+  const [assignModalOpen, setAssignModalOpen] = useState(false);
 
   const [nginxForm, setNginxForm] = useState<NginxSiteOptions | null>(null);
   const [phpForm, setPhpForm] = useState<PhpPoolOptions | null>(null);
@@ -158,6 +168,10 @@ export function SiteDetailWorkspace({
       setDnsReport(data.dnsReport || null);
       setVpsIpv4(data.vpsIpv4 || "");
       setAdminerPort(data.adminerPort || 7071);
+      if (role === "admin") {
+        setAssignableUsers(Array.isArray(data.users) ? data.users : []);
+        setHasMatchingMailDomain(Boolean(data.hasMatchingMailDomain));
+      }
 
       const clamped = clampForRole(
         role,
@@ -932,6 +946,47 @@ export function SiteDetailWorkspace({
                 </li>
               </ul>
             </div>
+
+            {role === "admin" && (
+              <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <h2 className="text-sm font-semibold text-slate-900">
+                      Site Ownership
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-500">
+                      Assign this site to a customer account or move it back to
+                      Admin. Storage &amp; domain quotas recalculate right away.
+                    </p>
+                  </div>
+                </div>
+                <div className="mt-3.5 rounded-xl border border-slate-100 bg-slate-50/80 px-3.5 py-2.5 text-xs">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                    Current Owner
+                  </div>
+                  <div className="mt-1 font-semibold text-slate-900">
+                    {(site.ownerId || "admin") === "admin"
+                      ? "Admin (Server Owner)"
+                      : (() => {
+                          const found = assignableUsers.find(
+                            (u) => u.id === site.ownerId
+                          );
+                          return found
+                            ? `${found.name} (${found.email})`
+                            : site.ownerId;
+                        })()}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAssignModalOpen(true)}
+                  className="mt-3.5 inline-flex w-full items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-4 py-2.5 text-xs font-semibold text-indigo-700 transition hover:bg-indigo-100"
+                >
+                  <UserCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                  Assign / Reassign Owner
+                </button>
+              </div>
+            )}
 
             <div className="rounded-2xl border border-slate-200/80 bg-white p-6 shadow-2xs">
               <h2 className="text-sm font-semibold text-slate-900">
@@ -2255,6 +2310,34 @@ export function SiteDetailWorkspace({
           );
         })()}
       </NativeModalDialog>
+
+      {role === "admin" && (
+        <AssignSiteOwnerModal
+          open={assignModalOpen}
+          site={site}
+          users={assignableUsers}
+          hasMatchingMailDomain={hasMatchingMailDomain}
+          onClose={() => setAssignModalOpen(false)}
+          onAssigned={(result) => {
+            const ownerLabel =
+              result.site.ownerId === "admin" || !result.site.ownerId
+                ? "Admin"
+                : result.targetUser?.email || "customer";
+            const mailNote = result.mailDomainTransferred
+              ? ` (plus mail domain & ${result.mailboxesTransferred} mailbox${result.mailboxesTransferred === 1 ? "" : "es"})`
+              : "";
+            const quotaNote = result.targetUser?.storageExceeded
+              ? " — storage limit exceeded; 503 maintenance mode activated."
+              : "";
+            notify(
+              `Assigned ${result.site.domain} to ${ownerLabel}${mailNote}${quotaNote}`,
+              result.targetUser?.storageExceeded ? "error" : "success"
+            );
+            void loadSiteDetails();
+            onSiteUpdated?.();
+          }}
+        />
+      )}
     </div>
   );
 }

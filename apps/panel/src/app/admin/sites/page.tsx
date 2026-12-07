@@ -5,6 +5,7 @@ import Link from "next/link";
 import { PlusCircle, RefreshCw, UploadCloud } from "lucide-react";
 import type { SiteRecord } from "@wpcloud/shared";
 import { SitesTable, type SiteOwnerInfo } from "@/components/SitesTable";
+import { AssignSiteOwnerModal } from "@/components/AssignSiteOwnerModal";
 import { useToast } from "@/components/ToastProvider";
 
 export default function AdminSitesPage() {
@@ -13,6 +14,7 @@ export default function AdminSitesPage() {
   const [users, setUsers] = useState<SiteOwnerInfo[]>([]);
   const [vpsIpv4, setVpsIpv4] = useState("");
   const [loading, setLoading] = useState(true);
+  const [assignSite, setAssignSite] = useState<SiteRecord | null>(null);
 
   const loadSites = useCallback(async () => {
     setLoading(true);
@@ -87,8 +89,33 @@ export default function AdminSitesPage() {
           vpsIpv4={vpsIpv4}
           emptyActionHref="/admin/sites/new"
           emptyImportHref="/admin/sites/import"
+          onAssignOwner={(site) => setAssignSite(site)}
         />
       )}
+
+      <AssignSiteOwnerModal
+        open={Boolean(assignSite)}
+        site={assignSite}
+        users={users}
+        onClose={() => setAssignSite(null)}
+        onAssigned={(result) => {
+          const ownerLabel =
+            result.site.ownerId === "admin" || !result.site.ownerId
+              ? "Admin"
+              : result.targetUser?.email || "customer";
+          const mailNote = result.mailDomainTransferred
+            ? ` (plus mail domain & ${result.mailboxesTransferred} mailbox${result.mailboxesTransferred === 1 ? "" : "es"})`
+            : "";
+          const quotaNote = result.targetUser?.storageExceeded
+            ? " — storage limit exceeded; 503 maintenance mode activated."
+            : "";
+          notify(
+            `Assigned ${result.site.domain} to ${ownerLabel}${mailNote}${quotaNote}`,
+            result.targetUser?.storageExceeded ? "error" : "success"
+          );
+          void loadSites();
+        }}
+      />
     </div>
   );
 }
